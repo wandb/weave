@@ -1713,7 +1713,9 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
     async def close(self) -> None:
         self._call_on_close_once()
         if hasattr(self._iterator_or_ctx_manager, "close"):
-            await self._iterator_or_ctx_manager.close()
+            closing = self._iterator_or_ctx_manager.close()
+            if inspect.isawaitable(closing):
+                await closing
 
     async def __aenter__(self) -> Self:
         if hasattr(

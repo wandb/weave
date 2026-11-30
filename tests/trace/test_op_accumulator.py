@@ -405,8 +405,9 @@ def test_iterator_wrapper_close_closes_the_stream(wrapper_class, make_stream, ex
         (_AsyncIteratorWrapper, _AsyncClosableStream, ["finish", "close", "close"]),
         (_DualIteratorWrapper, _AsyncClosableStream, ["finish", "close", "close"]),
         (_AsyncIteratorWrapper, lambda events: _async_numbers(), ["finish"]),
+        (_AsyncIteratorWrapper, _ClosableStream, ["finish", "close", "close"]),
     ],
-    ids=["async", "dual", "async-without-close"],
+    ids=["async", "dual", "async-without-close", "async-with-sync-close"],
 )
 async def test_iterator_wrapper_close_awaits_the_stream_close(
     wrapper_class, make_stream, expected
