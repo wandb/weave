@@ -212,9 +212,6 @@ def test_conversation_tracing_refreshes_bearer_auth(
         def wal_seed(self) -> str:
             return "stable"
 
-        def invalidate(self, token: str) -> None:
-            pass
-
     credentials = RotatingCredentials()
     weave_init._setup_conversation_tracing("ent", "proj", credentials)
     session = weave_init._conversation_export_session

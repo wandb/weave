@@ -45,8 +45,9 @@ class WandbCredentials(ABC):
     @abstractmethod
     def wal_seed(self) -> str: ...
 
-    @abstractmethod
-    def invalidate(self, token: str) -> None: ...
+    def invalidate(self, token: str) -> None:
+        """Discard a rejected token if the credentials cache it."""
+        return None
 
     def httpx_auth(self) -> httpx.Auth:
         return _WandbHttpxAuth(self)
@@ -70,9 +71,6 @@ class ApiKeyCredentials(WandbCredentials):
 
     def wal_seed(self) -> str:
         return self.api_key
-
-    def invalidate(self, token: str) -> None:
-        """Keep the configured API key."""
 
 
 class IdentityTokenCredentials(WandbCredentials):
