@@ -357,6 +357,14 @@ class _ClosableStream:
         self._events.append("close")
 
 
+class _AsyncIterableWithSyncClose(_ClosableStream):
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
 class _AsyncClosableStream:
     def __init__(self, events):
         self._events = events
@@ -405,7 +413,11 @@ def test_iterator_wrapper_close_closes_the_stream(wrapper_class, make_stream, ex
         (_AsyncIteratorWrapper, _AsyncClosableStream, ["finish", "close", "close"]),
         (_DualIteratorWrapper, _AsyncClosableStream, ["finish", "close", "close"]),
         (_AsyncIteratorWrapper, lambda events: _async_numbers(), ["finish"]),
-        (_AsyncIteratorWrapper, _ClosableStream, ["finish", "close", "close"]),
+        (
+            _AsyncIteratorWrapper,
+            _AsyncIterableWithSyncClose,
+            ["finish", "close", "close"],
+        ),
     ],
     ids=["async", "dual", "async-without-close", "async-with-sync-close"],
 )
@@ -425,6 +437,27 @@ async def test_iterator_wrapper_close_awaits_the_stream_close(
     await wrapper.close()
 
     assert events == expected
+
+
+def test_async_iterator_wrapper_close_needs_no_await_for_a_sync_close(recwarn):
+    events = []
+    stream = _AsyncIterableWithSyncClose(events)
+    wrapper_class = _select_iterator_wrapper(
+        stream, _SyncIteratorWrapper, _AsyncIteratorWrapper
+    )
+    wrapper = wrapper_class(
+        stream,
+        lambda value: None,
+        lambda error: None,
+        lambda: events.append("finish"),
+    )
+    assert wrapper_class is _AsyncIteratorWrapper
+
+    wrapper.close()
+    gc.collect()
+
+    assert events == ["finish", "close"]
+    assert [str(warning.message) for warning in recwarn] == []
 
 
 @pytest.mark.asyncio

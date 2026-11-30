@@ -13,6 +13,7 @@ from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Generator,
@@ -1668,6 +1669,14 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
         self._call_on_close_once()
 
 
+class _AlreadyDone:
+    """An awaitable that finishes at once; dropping it unawaited warns about nothing."""
+
+    def __await__(self) -> Generator[Any, None, None]:
+        return
+        yield
+
+
 class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
     def __aiter__(self) -> Self:
         return self
@@ -1710,12 +1719,14 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
         else:
             return value
 
-    async def close(self) -> None:
+    def close(self) -> Awaitable[None]:
+        # Not `async def`: a stream whose close() is synchronous must close without an await.
         self._call_on_close_once()
         if hasattr(self._iterator_or_ctx_manager, "close"):
             closing = self._iterator_or_ctx_manager.close()
             if inspect.isawaitable(closing):
-                await closing
+                return closing
+        return _AlreadyDone()
 
     async def __aenter__(self) -> Self:
         if hasattr(
