@@ -131,6 +131,44 @@ def make_wrapper(settings: OpSettings, *, responses_api: bool = False) -> Callab
     return litellm_wrapper
 
 
+class _LiteLLMPatcher(MultiPatcher):
+    def __init__(self, base: OpSettings) -> None:
+        super().__init__([])
+        self._base = base
+
+    def attempt_patch(self) -> bool:
+        try:
+            litellm = importlib.import_module("litellm")
+        except ImportError:
+            return False
+
+        # The import hook may already have called this patcher with the same settings.
+        if not self.patchers:
+            patchers = []
+            for name in ("completion", "acompletion", "responses", "aresponses"):
+                if not callable(getattr(litellm, name, None)):
+                    continue
+                op_settings = self._base.model_copy(
+                    update={
+                        "name": self._base.name or f"litellm.{name}",
+                        "kind": self._base.kind or "llm",
+                    }
+                )
+                patchers.append(
+                    SymbolPatcher(
+                        lambda: litellm,
+                        name,
+                        make_wrapper(
+                            op_settings,
+                            responses_api=name in {"responses", "aresponses"},
+                        ),
+                    )
+                )
+
+            self.patchers = patchers
+        return super().attempt_patch()
+
+
 def get_litellm_patcher(
     settings: IntegrationSettings | None = None,
 ) -> MultiPatcher | NoOpPatcher:
@@ -146,27 +184,5 @@ def get_litellm_patcher(
 
     base = with_integration_metadata(settings.op_settings, LITELLM_INTEGRATION)
 
-    try:
-        litellm = importlib.import_module("litellm")
-    except ImportError:
-        return NoOpPatcher()
-
-    patchers = []
-    for name in ("completion", "acompletion", "responses", "aresponses"):
-        if not callable(getattr(litellm, name, None)):
-            continue
-        op_settings = base.model_copy(
-            update={"name": base.name or f"litellm.{name}", "kind": base.kind or "llm"}
-        )
-        patchers.append(
-            SymbolPatcher(
-                lambda: litellm,
-                name,
-                make_wrapper(
-                    op_settings, responses_api=name in {"responses", "aresponses"}
-                ),
-            )
-        )
-
-    _litellm_patcher = MultiPatcher(patchers)
+    _litellm_patcher = _LiteLLMPatcher(base)
     return _litellm_patcher
