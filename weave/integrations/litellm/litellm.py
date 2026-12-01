@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import weave
@@ -15,6 +16,10 @@ from weave.trace.autopatch import IntegrationSettings, OpSettings
 from weave.trace.op import _add_accumulator
 
 if TYPE_CHECKING:
+    from litellm.types.llms.openai import (
+        ResponsesAPIResponse,
+        ResponsesAPIStreamingResponse,
+    )
     from litellm.utils import ModelResponse
 
 _litellm_patcher: MultiPatcher | None = None
@@ -87,27 +92,40 @@ def litellm_accumulator(
     return acc
 
 
+def litellm_responses_accumulator(
+    acc: ResponsesAPIResponse | None, event: ResponsesAPIStreamingResponse
+) -> ResponsesAPIResponse | None:
+    # LiteLLM includes a full response on lifecycle events, including incomplete and failed ones.
+    return getattr(event, "response", acc)
+
+
 # LiteLLM does so odd stuff with pydantic objects which result in our auto
 # serialization not working correctly. Here we just blindly dump to a dict instead.
-def litellm_on_finish_post_processor(value: Any) -> Any:
+def litellm_on_finish_post_processor(value: Any, *, exclude_none: bool = False) -> Any:
     import pydantic
 
     value_to_finish = value
     if isinstance(value, pydantic.BaseModel):
-        value_to_finish = value.model_dump()
+        value_to_finish = value.model_dump(exclude_none=exclude_none)
 
     return value_to_finish
 
 
-def make_wrapper(settings: OpSettings) -> Callable:
+def make_wrapper(settings: OpSettings, *, responses_api: bool = False) -> Callable:
+    accumulator = (
+        litellm_responses_accumulator if responses_api else litellm_accumulator
+    )
+
     def litellm_wrapper(fn: Callable) -> Callable:
         op_kwargs = settings.model_dump()
         op = weave.op(fn, **op_kwargs)
         return _add_accumulator(
             op,  # type: ignore
-            make_accumulator=lambda inputs: litellm_accumulator,
+            make_accumulator=lambda inputs: accumulator,
             should_accumulate=should_use_accumulator,
-            on_finish_post_processor=litellm_on_finish_post_processor,
+            on_finish_post_processor=partial(
+                litellm_on_finish_post_processor, exclude_none=responses_api
+            ),
         )
 
     return litellm_wrapper
@@ -128,32 +146,27 @@ def get_litellm_patcher(
 
     base = with_integration_metadata(settings.op_settings, LITELLM_INTEGRATION)
 
-    completion_settings = base.model_copy(
-        update={
-            "name": base.name or "litellm.completion",
-            "kind": base.kind or "llm",
-        }
-    )
-    acompletion_settings = base.model_copy(
-        update={
-            "name": base.name or "litellm.acompletion",
-            "kind": base.kind or "llm",
-        }
-    )
+    try:
+        litellm = importlib.import_module("litellm")
+    except ImportError:
+        return NoOpPatcher()
 
-    _litellm_patcher = MultiPatcher(
-        [
+    patchers = []
+    for name in ("completion", "acompletion", "responses", "aresponses"):
+        if not callable(getattr(litellm, name, None)):
+            continue
+        op_settings = base.model_copy(
+            update={"name": base.name or f"litellm.{name}", "kind": base.kind or "llm"}
+        )
+        patchers.append(
             SymbolPatcher(
-                lambda: importlib.import_module("litellm"),
-                "completion",
-                make_wrapper(completion_settings),
-            ),
-            SymbolPatcher(
-                lambda: importlib.import_module("litellm"),
-                "acompletion",
-                make_wrapper(acompletion_settings),
-            ),
-        ]
-    )
+                lambda: litellm,
+                name,
+                make_wrapper(
+                    op_settings, responses_api=name in {"responses", "aresponses"}
+                ),
+            )
+        )
 
+    _litellm_patcher = MultiPatcher(patchers)
     return _litellm_patcher
