@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from typing import Any, cast
@@ -553,3 +554,84 @@ def test_patch_integration_multi(setup_env, success):
         assert ("symbol1" in patch_module._PATCHED_INTEGRATIONS) is success
         assert ("symbol2" in patch_module._PATCHED_INTEGRATIONS) is success
         assert ("symbol3" in patch_module._PATCHED_INTEGRATIONS) is success
+
+
+def test_import_hook_patches_dotted_namespace_package_on_import(
+    setup_env, monkeypatch, tmp_path
+):
+    """WeaveImportHook must match dotted keys like 'google.genai' imported after weave.init()."""
+    pkg_dir = tmp_path / "fake_ns_pkg" / "genai"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (pkg_dir / "child.py").write_text("CHILD = 2\n", encoding="utf-8")
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    for name in ("fake_ns_pkg", "fake_ns_pkg.genai", "fake_ns_pkg.genai.child"):
+        _reset_import(monkeypatch, name)
+
+    register_import_hook()
+    mock_patch_func = MagicMock()
+
+    with patch.dict(
+        "weave.integrations.patch.INTEGRATION_MODULE_MAPPING",
+        {"fake_ns_pkg.genai": mock_patch_func},
+    ):
+        mod = importlib.import_module("fake_ns_pkg.genai")
+        assert mod.VALUE == 1
+        mock_patch_func.assert_called_once()
+        assert "fake_ns_pkg.genai" in patch_module._PATCHED_INTEGRATIONS
+
+        # Importing a submodule must not trigger a second patch call.
+        child = importlib.import_module("fake_ns_pkg.genai.child")
+        assert child.CHILD == 2
+        mock_patch_func.assert_called_once()
+
+
+def test_import_hook_skips_suppressed_dotted_module(setup_env, monkeypatch, tmp_path):
+    """Suppressed dotted integrations (e.g. google.genai under ADK) are not wrapped."""
+    pkg_dir = tmp_path / "fake_suppressed_ns" / "genai"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    for name in ("fake_suppressed_ns", "fake_suppressed_ns.genai"):
+        _reset_import(monkeypatch, name)
+
+    register_import_hook()
+    patch_module._SUPPRESSED_INTEGRATIONS.add("fake_suppressed_ns.genai")
+    mock_patch_func = MagicMock()
+
+    with patch.dict(
+        "weave.integrations.patch.INTEGRATION_MODULE_MAPPING",
+        {"fake_suppressed_ns.genai": mock_patch_func},
+    ):
+        importlib.import_module("fake_suppressed_ns.genai")
+        mock_patch_func.assert_not_called()
+
+
+@pytest.mark.parametrize("adk_patches", [True, False])
+def test_patch_google_adk_claims_genai_before_nested_import(
+    setup_env, monkeypatch, adk_patches
+):
+    """Importing the ADK integration imports google.genai; the hook must not patch it first."""
+    genai_patch_func = MagicMock()
+
+    def fake_patch_integration(**kwargs):
+        _patch_if_needed("google.genai")
+        if adk_patches:
+            patch_module._PATCHED_INTEGRATIONS.add("google.adk")
+
+    monkeypatch.setattr(patch_module, "_patch_integration", fake_patch_integration)
+    with patch.dict(
+        "weave.integrations.patch.INTEGRATION_MODULE_MAPPING",
+        {"google.genai": genai_patch_func},
+    ):
+        patch_module.patch_google_adk()
+
+    genai_patch_func.assert_not_called()
+    assert ("google.genai" in patch_module._SUPPRESSED_INTEGRATIONS) is adk_patches
+    assert (
+        "google.generativeai" in patch_module._SUPPRESSED_INTEGRATIONS
+    ) is adk_patches
