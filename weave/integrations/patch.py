@@ -191,26 +191,31 @@ def patch_google_adk(settings: IntegrationSettings | None = None) -> None:
     request/response on the new agents pipeline and the legacy
     call-level integration.
 
-    Note: the import hook currently matches only root modules, so
-    ``import google.adk`` after ``weave.init()`` will *not* auto-trigger
-    this patch (the root module ``google`` is not in the mapping).
-    Either import ADK before calling ``weave.init()`` so
-    ``implicit_patch()`` catches it, or call ``patch_google_adk()``
-    explicitly after init. Follow-up work will extend the hook to match
-    dotted paths.
+    Suppression is claimed before ADK is patched: importing the ADK
+    integration imports ``google.genai``, which would otherwise let the
+    import hook patch google-genai first.
     """
-    _patch_integration(
-        module_path="weave.integrations.google_adk.google_adk_sdk",
-        patcher_func_getter_name="get_google_adk_patcher",
-        triggering_symbols=["google.adk"],
-        settings=settings,
-    )
-    # Only suppress google-genai if ADK actually patched (i.e.
-    # ``settings.enabled`` wasn't False). Both wire names go in so
-    # explicit calls and ``implicit_patch`` both defer.
-    if "google.adk" in _PATCHED_INTEGRATIONS:
-        _SUPPRESSED_INTEGRATIONS.add("google.genai")
-        _SUPPRESSED_INTEGRATIONS.add("google.generativeai")
+    with _PATCH_LOCK:
+        claimed = {
+            name
+            for name in ("google.genai", "google.generativeai")
+            if name not in _PATCHED_INTEGRATIONS
+            and name not in _SUPPRESSED_INTEGRATIONS
+        }
+        _SUPPRESSED_INTEGRATIONS.update(claimed)
+    try:
+        _patch_integration(
+            module_path="weave.integrations.google_adk.google_adk_sdk",
+            patcher_func_getter_name="get_google_adk_patcher",
+            triggering_symbols=["google.adk"],
+            settings=settings,
+        )
+    finally:
+        # Only keep the suppression if ADK actually patched (i.e.
+        # ``settings.enabled`` wasn't False).
+        with _PATCH_LOCK:
+            if "google.adk" not in _PATCHED_INTEGRATIONS:
+                _SUPPRESSED_INTEGRATIONS.difference_update(claimed)
 
 
 def patch_huggingface(settings: IntegrationSettings | None = None) -> None:
@@ -545,14 +550,12 @@ class WeaveImportHook(MetaPathFinder):
         We don't actually find or load modules - we just detect when a supported
         integration is being imported and schedule it for patching after import.
         """
-        # Check if this is a root module we support (not a submodule)
-        root_module = fullname.split(".")[0]
-
-        # If this is one of our supported integrations and not yet patched,
-        # we'll patch it after it's imported
+        # Match supported integration keys directly, including dotted namespace
+        # packages such as "google.genai", "google.adk", and "google.generativeai".
         if (
-            root_module in INTEGRATION_MODULE_MAPPING
-            and root_module not in _PATCHED_INTEGRATIONS
+            fullname in INTEGRATION_MODULE_MAPPING
+            and fullname not in _PATCHED_INTEGRATIONS
+            and fullname not in _SUPPRESSED_INTEGRATIONS
         ):
             # We don't actually find the spec - let the normal import system do that
             # But we'll use a Loader wrapper to patch after import
@@ -565,9 +568,9 @@ class WeaveImportHook(MetaPathFinder):
                     if spec is not None:
                         break
 
-            if spec is not None and fullname == root_module:
+            if spec is not None and spec.loader is not None:
                 # Wrap the loader to patch after import
-                spec.loader = PatchingLoader(spec.loader, root_module)
+                spec.loader = PatchingLoader(spec.loader, fullname)
                 return spec
 
         # Not our concern, let other finders handle it
