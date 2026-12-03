@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import types
 from typing import Any, cast
@@ -10,10 +11,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import weave.integrations.patch as patch_module
+from weave.integrations.litellm import litellm as litellm_integration
 from weave.integrations.patch import (
     _patch_if_needed,
     _patch_integration,
     implicit_patch,
+    patch_litellm,
     patch_openai,
     patch_openai_agents,
     register_import_hook,
@@ -21,6 +24,7 @@ from weave.integrations.patch import (
     unregister_import_hook,
 )
 from weave.trace import weave_init
+from weave.trace.autopatch import IntegrationSettings, OpSettings
 from weave.wandb_interface.auth import ApiKeyCredentials
 
 
@@ -320,6 +324,25 @@ def test_explicit_patch_still_works(setup_env, monkeypatch):
         mock_patcher.attempt_patch.assert_called_once()
 
         assert "openai" in patch_module._PATCHED_INTEGRATIONS
+
+
+def test_explicit_litellm_settings_before_import(setup_env, monkeypatch, tmp_path):
+    (tmp_path / "litellm.py").write_text(
+        "def completion(): pass\noriginal = completion\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(litellm_integration, "_litellm_patcher", None)
+    register_import_hook()
+
+    with patch.dict(sys.modules):
+        patch_litellm(
+            IntegrationSettings(op_settings=OpSettings(name="custom.completion"))
+        )
+
+        litellm = importlib.import_module("litellm")
+        assert litellm.completion.name == "custom.completion"
+        assert litellm_integration.get_litellm_patcher().undo_patch()
+        assert litellm.completion is litellm.original
 
 
 def test_reset_patched_integrations(setup_env, monkeypatch):
