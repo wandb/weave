@@ -673,3 +673,5 @@ async def test_scorer_failure_preserves_output_and_sibling_scores(weave_active):
     assert rows[1]["scores"]["good_scorer"] == {"valid": True}
     assert rows[1]["scores"]["failing_scorer"] == {}
     assert "model_latency" in rows[1]
+
+    assert eval_results.summary["good_scorer"]["valid"]["true_fraction"] == 1.0
