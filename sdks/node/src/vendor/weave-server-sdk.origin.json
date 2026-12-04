@@ -1,5 +1,5 @@
 {
-  "core_commit": "20a1225fc9f7868413a7a5b55fcdf0ebd6ee64e4",
-  "services/weave-trace/openapi.json": "sha256:c7aef0bd6828f32db7faa11742f188086a45b3400534b7205e912a8143348d97",
+  "core_commit": "07e52b618494283738a0398fd72e3dae478c505a",
+  "services/weave-trace/openapi.json": "sha256:965716105b07f84d4c575aa7b89bee9ec2caf63c1f0cab5f34d6d880e49ec2ef",
   "services/weave-trace/tools/codegen/openapi.stainless.yml": "sha256:2c9bef08f4177b8f7bd674f8a2187e886498d467db1592c4c45868a2b37376a7"
 }
