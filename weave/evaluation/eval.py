@@ -292,20 +292,35 @@ class Evaluation(Object):
 
         scores = {}
         if scorers := self.scorers:
-            # Run all scorer calls in parallel
-            scorer_tasks = [
-                model_call.apply_scorer(scorer, example) for scorer in scorers
-            ]
-            apply_scorer_results = await asyncio.gather(*scorer_tasks)
+            # Run all scorer calls in parallel. An ordinary exception from one
+            # scorer is returned as that scorer's result, so the row keeps its
+            # model output and the other scorers' results. OpCallError and
+            # cancellation still propagate right away.
+            async def apply_one(scorer: ScorerLike) -> Any:
+                try:
+                    return await model_call.apply_scorer(scorer, example)
+                except OpCallError:
+                    raise
+                except Exception as exc:
+                    return exc
+
+            apply_scorer_results = await asyncio.gather(
+                *(apply_one(scorer) for scorer in scorers)
+            )
 
             # Process results and build scores dict
             for scorer, apply_scorer_result in zip(
                 scorers, apply_scorer_results, strict=False
             ):
-                result = apply_scorer_result.result
                 scorer_attributes = get_scorer_attributes(scorer)
                 scorer_name = scorer_attributes.scorer_name
-                scores[scorer_name] = result
+                if isinstance(apply_scorer_result, Exception):
+                    logger.info("Scorer %s failed", scorer_name)
+                    traceback.print_exception(apply_scorer_result)
+                    # Same empty dict a failed row gets, but only for this scorer.
+                    scores[scorer_name] = {}
+                    continue
+                scores[scorer_name] = apply_scorer_result.result
 
         return {
             self._output_key: model_output,
