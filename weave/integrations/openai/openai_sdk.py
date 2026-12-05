@@ -368,11 +368,14 @@ def should_use_accumulator(inputs: dict) -> bool:
     return (
         isinstance(inputs, dict)
         and bool(inputs.get("stream"))
-        # This is very critical. When `"X-Stainless-Raw-Response` is true, the response
-        # is an APIResponse object. This is very hard to mock/patch for the streaming use
-        # case, so we don't even try.
-        and not inputs.get("extra_headers", {}).get("X-Stainless-Raw-Response")
-        == "true"
+        # This is very critical. When `"X-Stainless-Raw-Response` is "true" or "stream",
+        # the response is an APIResponse object. This is very hard to mock/patch for the
+        # streaming use case, so we don't even try.
+        and not (
+            isinstance(inputs.get("extra_headers"), dict)
+            and inputs["extra_headers"].get("X-Stainless-Raw-Response")
+            in ("true", "stream")
+        )
     )
 
 
@@ -761,7 +764,15 @@ def responses_accumulator(acc: Response | None, value: ResponseStreamEvent) -> R
 
 
 def should_use_responses_accumulator(inputs: dict) -> bool:
-    return isinstance(inputs, dict) and inputs.get("stream") is True
+    return (
+        isinstance(inputs, dict)
+        and inputs.get("stream") is True
+        and not (
+            isinstance(inputs.get("extra_headers"), dict)
+            and inputs["extra_headers"].get("X-Stainless-Raw-Response")
+            in ("true", "stream")
+        )
+    )
 
 
 def responses_on_finish_post_processor(value: Response | None) -> dict | None:
