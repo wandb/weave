@@ -102,5 +102,5 @@ def is_publicly_routable_ip(
         or addr.is_unspecified
         or addr in SHARED_ADDRESS_SPACE
         # Deprecated fec0::/10, which Python counts as global.
-        or (addr.version == 6 and addr.is_site_local)
+        or (isinstance(addr, ipaddress.IPv6Address) and addr.is_site_local)
     )
