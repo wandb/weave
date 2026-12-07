@@ -4,7 +4,8 @@ import base64
 import json
 import multiprocessing
 import os
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import BytesIO
@@ -15,6 +16,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import requests
+from filelock import Timeout as FileLockTimeout
 from requests.adapters import HTTPAdapter
 from urllib3.response import HTTPResponse
 
@@ -566,7 +568,7 @@ def test_invalidate_rejects_on_disk_token_when_persistence_fails(
     else:
 
         def fail_lock() -> None:
-            raise TimeoutError("credentials file is locked")
+            raise FileLockTimeout(str(credentials.credentials_file))
 
         monkeypatch.setattr(credentials._credentials_file_lock, "acquire", fail_lock)
     credentials.invalidate("token-1")
@@ -634,7 +636,7 @@ def test_credentials_updates_preserve_other_process_writes(
         with ThreadPoolExecutor(max_workers=1) as executor:
             writing = executor.submit(other._write_cached_token, "new-token", expiry)
             try:
-                with pytest.raises(TimeoutError):
+                with pytest.raises(FutureTimeoutError):
                     writing.result(timeout=0.2)
             finally:
                 resume.set()
