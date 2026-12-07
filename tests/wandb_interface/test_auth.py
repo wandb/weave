@@ -587,6 +587,7 @@ def _pause_credentials_update(
     read_started: Event,
     resume: Event,
 ) -> None:
+    """Pause a child process after its cache read to force overlapping updates."""
     credentials = auth.IdentityTokenCredentials(API_URL, token_file, credentials_file)
     read_file = credentials._read_credentials_file
 
@@ -608,6 +609,7 @@ def _pause_credentials_update(
 def test_credentials_updates_preserve_other_process_writes(
     tmp_path: Path, operation: str
 ) -> None:
+    """Keep a refresh and other hosts' entries when cache updates overlap."""
     credentials = auth.IdentityTokenCredentials(
         API_URL, tmp_path / "identity.jwt", tmp_path / "credentials.json"
     )
@@ -736,6 +738,7 @@ def test_completion_write_retries_with_identical_payload(
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
 ) -> None:
+    """Replay a completion write once with fresh auth and the original payload."""
     credentials, exchanges = identity_credentials
     received: list[tuple[str, str, bytes]] = []
 
