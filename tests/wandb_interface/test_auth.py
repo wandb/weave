@@ -595,7 +595,7 @@ def _pause_credentials_update(
         data = read_file()
         read_started.set()
         if not resume.wait(15):
-            raise TimeoutError("Timed out waiting to finish the credentials update")
+            raise RuntimeError("Timed out waiting to finish the credentials update")
         return data
 
     with patch.object(credentials, "_read_credentials_file", pause_read):
