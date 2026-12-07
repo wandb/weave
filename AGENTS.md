@@ -96,6 +96,9 @@ transport. Failed token exchanges are cached in-process for 30 seconds to
 prevent request traffic from repeatedly calling an unavailable token endpoint.
 If the credentials file is not writable, the exchanged token remains cached
 in-process and credential persistence emits one warning per credentials object.
+Weave credential-cache writes and invalidation share a sidecar file lock across
+processes. Keep the lock around the complete read/compare/update operation and
+leave network token exchange outside it. Lock timeouts use in-process caching.
 
 ## Generated Files — Do Not Hand-Edit
 

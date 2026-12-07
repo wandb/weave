@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import os
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import BytesIO
+from multiprocessing.synchronize import Event
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -545,9 +549,11 @@ def test_invalidate_preserves_tokens_refreshed_by_another_credentials_instance(
     assert exchanges == ["token-1", "token-2"]
 
 
+@pytest.mark.parametrize("failure", ["write", "lock"])
 def test_invalidate_rejects_on_disk_token_when_persistence_fails(
     identity_credentials: tuple[auth.IdentityTokenCredentials, list[str]],
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     credentials, exchanges = identity_credentials
     assert credentials.access_token() == "token-1"
@@ -555,13 +561,106 @@ def test_invalidate_rejects_on_disk_token_when_persistence_fails(
     def fail_replace(data: dict[str, object]) -> None:
         raise OSError("read-only filesystem")
 
-    monkeypatch.setattr(credentials, "_replace_credentials_file", fail_replace)
+    if failure == "write":
+        monkeypatch.setattr(credentials, "_replace_credentials_file", fail_replace)
+    else:
+
+        def fail_lock() -> None:
+            raise TimeoutError("credentials file is locked")
+
+        monkeypatch.setattr(credentials._credentials_file_lock, "acquire", fail_lock)
     credentials.invalidate("token-1")
     assert credentials.access_token() == "token-2"
     credentials.invalidate("token-2")
     assert credentials.access_token() == "token-3"
     assert _cached_access_token(credentials) == "token-1"
     assert exchanges == ["token-1", "token-2", "token-3"]
+
+
+def _pause_credentials_update(
+    token_file: Path,
+    credentials_file: Path,
+    operation: str,
+    expiry: datetime,
+    read_started: Event,
+    resume: Event,
+) -> None:
+    credentials = auth.IdentityTokenCredentials(API_URL, token_file, credentials_file)
+    read_file = credentials._read_credentials_file
+
+    def pause_read() -> dict[str, object]:
+        data = read_file()
+        read_started.set()
+        if not resume.wait(15):
+            raise TimeoutError("Timed out waiting to finish the credentials update")
+        return data
+
+    with patch.object(credentials, "_read_credentials_file", pause_read):
+        if operation == "invalidate":
+            credentials.invalidate("token-1")
+        else:
+            credentials._write_cached_token("token-2", expiry)
+
+
+@pytest.mark.parametrize("operation", ["invalidate", "write"])
+def test_credentials_updates_preserve_other_process_writes(
+    tmp_path: Path, operation: str
+) -> None:
+    credentials = auth.IdentityTokenCredentials(
+        API_URL, tmp_path / "identity.jwt", tmp_path / "credentials.json"
+    )
+    expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+    credentials._write_cached_token("token-1", expiry)
+    context = multiprocessing.get_context("spawn")
+    read_started, resume = context.Event(), context.Event()
+    process = context.Process(
+        target=_pause_credentials_update,
+        args=(
+            credentials.token_file,
+            credentials.credentials_file,
+            operation,
+            expiry,
+            read_started,
+            resume,
+        ),
+    )
+    process.start()
+    other_url = API_URL if operation == "invalidate" else "https://other.wandb.test"
+    other = auth.IdentityTokenCredentials(
+        other_url, credentials.token_file, credentials.credentials_file
+    )
+    try:
+        assert read_started.wait(15)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            writing = executor.submit(other._write_cached_token, "new-token", expiry)
+            try:
+                with pytest.raises(TimeoutError):
+                    writing.result(timeout=0.2)
+            finally:
+                resume.set()
+            writing.result(timeout=10)
+    finally:
+        resume.set()
+        process.join(timeout=15)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+    assert process.exitcode == 0
+    entries = json.loads(credentials.credentials_file.read_text(encoding="utf-8"))[
+        "credentials"
+    ]
+    expected = {
+        other_url: {
+            "access_token": "new-token",
+            "expires_at": expiry.strftime(auth.EXPIRES_AT_FORMAT),
+        }
+    }
+    if operation == "write":
+        expected[API_URL] = {
+            "access_token": "token-2",
+            "expires_at": expiry.strftime(auth.EXPIRES_AT_FORMAT),
+        }
+    assert entries == expected
 
 
 @pytest.mark.parametrize("retry_status", [200, 401])
@@ -627,6 +726,63 @@ def test_trace_server_retries_with_refreshed_identity_token(
     ]
     assert exchanges == ["token-1", "token-2"]
     assert _cached_access_token(credentials) == "token-2"
+
+
+@pytest.mark.parametrize("operation", ["call_end", "calls_complete"])
+def test_completion_write_retries_with_identical_payload(
+    identity_credentials: tuple[auth.IdentityTokenCredentials, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    credentials, exchanges = identity_credentials
+    received: list[tuple[str, str, bytes]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        received.append(
+            (request.url.path, request.headers["Authorization"], request.content)
+        )
+        return httpx.Response(401 if len(received) == 1 else 200, json={})
+
+    monkeypatch.setattr(
+        remote_http_trace_server,
+        "DefaultHttpxClient",
+        partial(DefaultHttpxClient, transport=httpx.MockTransport(handle)),
+    )
+    now = "2026-11-11T19:39:29Z"
+    call = {
+        "project_id": "mozilla/eval-test",
+        "id": "call-id",
+        "ended_at": now,
+        "summary": {"score": 1},
+    }
+    server = remote_http_trace_server.RemoteHTTPTraceServer(TRACE_URL)
+    server.set_auth(credentials)
+    try:
+        if operation == "call_end":
+            payload = {"end": call}
+            path = "/call/end"
+            server.call_end(payload)
+        else:
+            call.update(
+                trace_id="trace-id",
+                op_name="evaluation",
+                started_at=now,
+                attributes={},
+                inputs={},
+            )
+            payload = {"batch": [call]}
+            path = "/v2/mozilla/eval-test/calls/complete"
+            server.calls_complete(payload)
+    finally:
+        server._stainless_client.close()
+
+    assert [(route, header) for route, header, _ in received] == [
+        (path, "Bearer token-1"),
+        (path, "Bearer token-2"),
+    ]
+    assert received[0][2] == received[1][2]
+    assert json.loads(received[1][2]) == payload
+    assert exchanges == ["token-1", "token-2"]
 
 
 def _cached_access_token(credentials: auth.IdentityTokenCredentials) -> str:

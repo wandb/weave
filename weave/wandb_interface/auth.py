@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import httpx
+from filelock import FileLock
 from requests import PreparedRequest, Response
 from requests.cookies import RequestsCookieJar
 from requests.utils import rewind_body
@@ -30,6 +31,7 @@ DEFAULT_CREDENTIALS_FILE = Path("~/.config/wandb/credentials.json").expanduser()
 EXPIRES_AT_FORMAT = "%Y-%m-%d %H:%M:%S"
 IDENTITY_TOKEN_FILE_ENV = "WANDB_IDENTITY_TOKEN_FILE"
 TOKEN_EXCHANGE_FAILURE_COOLDOWN_SECONDS = 30
+CREDENTIALS_FILE_LOCK_TIMEOUT_SECONDS = 5
 TOKEN_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 TOKEN_REFRESH_SKEW = timedelta(minutes=5)
 WANDB_API_BASIC_USERNAME = "api"
@@ -84,6 +86,10 @@ class IdentityTokenCredentials(WandbCredentials):
         self.token_file = token_file
         self.credentials_file = credentials_file
         self._lock = threading.Lock()
+        self._credentials_file_lock = FileLock(
+            f"{credentials_file}.lock",
+            timeout=CREDENTIALS_FILE_LOCK_TIMEOUT_SECONDS,
+        )
         self._cached_access_token: tuple[str, datetime] | None = None
         self._rejected_file_token: str | None = None
         self._credentials_write_warning_emitted = False
@@ -208,33 +214,35 @@ class IdentityTokenCredentials(WandbCredentials):
         return token, datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
     def _write_cached_token(self, token: str, expires_at: datetime) -> None:
-        data = self._read_credentials_file()
-        credentials = data.get("credentials")
-        if not isinstance(credentials, dict):
-            credentials = {}
-            data["credentials"] = credentials
-        credentials[self.base_url] = {
-            "access_token": token,
-            "expires_at": expires_at.astimezone(timezone.utc).strftime(
-                EXPIRES_AT_FORMAT
-            ),
-        }
-        self._replace_credentials_file(data)
+        with self._credentials_file_lock:
+            data = self._read_credentials_file()
+            credentials = data.get("credentials")
+            if not isinstance(credentials, dict):
+                credentials = {}
+                data["credentials"] = credentials
+            credentials[self.base_url] = {
+                "access_token": token,
+                "expires_at": expires_at.astimezone(timezone.utc).strftime(
+                    EXPIRES_AT_FORMAT
+                ),
+            }
+            self._replace_credentials_file(data)
         self._rejected_file_token = None
 
     def _drop_cached_token_from_file(self, token: str) -> None:
-        data = self._read_credentials_file()
-        entries = data.get("credentials")
-        if not isinstance(entries, dict):
-            return
-        entry = entries.get(self.base_url)
-        if not isinstance(entry, dict):
-            return
-        if entry.get("access_token") != token:
-            return
+        with self._credentials_file_lock:
+            data = self._read_credentials_file()
+            entries = data.get("credentials")
+            if not isinstance(entries, dict):
+                return
+            entry = entries.get(self.base_url)
+            if not isinstance(entry, dict):
+                return
+            if entry.get("access_token") != token:
+                return
 
-        del entries[self.base_url]
-        self._replace_credentials_file(data)
+            del entries[self.base_url]
+            self._replace_credentials_file(data)
 
     def _read_credentials_entry(self) -> dict[str, object]:
         entries = self._read_credentials_file().get("credentials")
