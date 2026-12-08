@@ -98,6 +98,8 @@ class MultiTaskBinaryClassificationF1(weave.Scorer):
         for class_name in self.class_names:
             class_label = target.get(class_name)
             class_output = model_output.get(class_name) if model_output else None
+            if class_output is None:
+                class_output = False
             result[class_name] = {
                 "correct": class_label == class_output,
                 "negative": not class_output,
