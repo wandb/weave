@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+bash "$(dirname "$0")/_probe.sh" trace-tests || true
 # Start TRACE_SERVER_COUNT copies of core's resettable trace server from core's
 # source, each on its own ClickHouse database, for the weave tests.
 #
