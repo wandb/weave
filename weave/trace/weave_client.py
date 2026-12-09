@@ -1587,6 +1587,9 @@ class WeaveClient:
         Returns:
             The created Call object.
         """
+        if self.is_disabled:
+            return placeholder_call()
+
         if is_tracing_setting_disabled() or (
             is_op(op) and should_skip_tracing_for_op(cast(Op, op))
         ):
@@ -1811,6 +1814,9 @@ class WeaveClient:
         summary statistics (e.g. usage and status counts) before being written
         to the database.
         """
+        if self.is_disabled:
+            return None
+
         if (
             is_tracing_setting_disabled()
             or (op is not None and should_skip_tracing_for_op(op))

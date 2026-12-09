@@ -212,16 +212,16 @@ def publish(
     else:
         save_name = obj.__class__.__name__
 
-    client = weave_client_context.get_weave_client()
-    if should_disable_weave() or (client is not None and client.is_disabled):
+    client = (
+        None if should_disable_weave() else weave_client_context.require_weave_client()
+    )
+    if client is None or client.is_disabled:
         return weave_client.ObjectRef(
             entity="DISABLED",
             project="DISABLED",
             name=save_name,
             _digest="DISABLED",
         )
-
-    client = weave_client_context.require_weave_client()
 
     ref = client._save_object(obj, save_name, "latest")
 
