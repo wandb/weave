@@ -615,6 +615,15 @@ export interface SpanQueryParams {
 
   include_details?: boolean;
 
+  include_message_previews?: boolean;
+
+  /**
+   * Match each Insights filter on any trace in the conversation or all filters on
+   * the queried trace. At trace scope, failures match the turns they are attributed
+   * to.
+   */
+  insight_filter_scope?: 'any_trace_in_conversation' | 'trace';
+
   insight_filters?: Array<SpanQueryParams.InsightFilter>;
 
   limit?: number;
@@ -627,11 +636,25 @@ export interface SpanQueryParams {
 
   signal_filters?: SpanQueryParams.SignalFilters | null;
 
+  /**
+   * Without `group_by`, sorts span rows by a span column such as `started_at`,
+   * `ended_at` or `input_tokens`; the default is `started_at` descending. With
+   * `group_by`, sorts groups by a group key alias, a measure alias, or an aggregate:
+   * `last_seen`, `first_seen`, `span_count`, `invocation_count`,
+   * `conversation_count`, `error_count`, `total_duration_ms` or a `total_*_tokens`
+   * sum; the default is the first measure, else `last_seen` descending. Span columns
+   * such as `started_at` are rejected for grouped queries.
+   */
   sort_by?: Array<SpanQueryParams.SortBy> | null;
 
   started_after?: string | null;
 
   started_before?: string | null;
+
+  /**
+   * Filter by live tag assignments on a conversation or trace.
+   */
+  tag_filter?: SpanQueryParams.TagFilter | null;
 }
 
 export namespace SpanQueryParams {
@@ -992,6 +1015,26 @@ export namespace SpanQueryParams {
     field: string;
 
     direction?: 'asc' | 'desc';
+  }
+
+  /**
+   * Filter by live tag assignments on a conversation or trace.
+   */
+  export interface TagFilter {
+    /**
+     * Match live assignments of any listed tag.
+     */
+    tag_ids: Array<string>;
+
+    /**
+     * Exclude matches instead of including them.
+     */
+    exclude?: boolean;
+
+    /**
+     * Match tags on any trace in the conversation or on the queried trace.
+     */
+    scope?: 'any_trace_in_conversation' | 'trace';
   }
 }
 
