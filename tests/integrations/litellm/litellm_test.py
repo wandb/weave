@@ -317,3 +317,7 @@ async def test_litellm_responses(
     assert call.exception is None
     assert call.output == response.model_dump(exclude_none=True)
     assert call.output["usage"]["total_tokens"] > 0
+    if stream:
+        usage = call.summary["usage"][response.model]
+        assert usage["cache_read_input_tokens"] == 5
+        assert usage["cache_creation_input_tokens"] == 2

@@ -119,6 +119,10 @@ def make_wrapper(settings: OpSettings, *, responses_api: bool = False) -> Callab
     def litellm_wrapper(fn: Callable) -> Callable:
         op_kwargs = settings.model_dump()
         op = weave.op(fn, **op_kwargs)
+        if responses_api:
+            from weave.integrations.openai.openai_sdk import openai_on_finish
+
+            op._set_on_finish_handler(openai_on_finish)
         return _add_accumulator(
             op,  # type: ignore
             make_accumulator=lambda inputs: accumulator,
