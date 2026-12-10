@@ -11,15 +11,13 @@ from weave.integrations.integration_metadata import (
     with_integration_metadata,
 )
 from weave.integrations.integration_utilities import should_use_accumulator
+from weave.integrations.openai.usage import openai_on_finish
 from weave.integrations.patcher import MultiPatcher, NoOpPatcher, SymbolPatcher
 from weave.trace.autopatch import IntegrationSettings, OpSettings
 from weave.trace.op import _add_accumulator
 
 if TYPE_CHECKING:
-    from litellm.types.llms.openai import (
-        ResponsesAPIResponse,
-        ResponsesAPIStreamingResponse,
-    )
+    from litellm.types.llms.openai import ResponsesAPIStreamingResponse
     from litellm.utils import ModelResponse
 
 _litellm_patcher: MultiPatcher | None = None
@@ -93,10 +91,77 @@ def litellm_accumulator(
 
 
 def litellm_responses_accumulator(
-    acc: ResponsesAPIResponse | None, event: ResponsesAPIStreamingResponse
-) -> ResponsesAPIResponse | None:
-    # LiteLLM includes a full response on lifecycle events, including incomplete and failed ones.
-    return getattr(event, "response", acc)
+    acc: dict[str, Any] | None, event: ResponsesAPIStreamingResponse
+) -> dict[str, Any] | None:
+    data = event.model_dump(exclude_none=True)
+    kind = data["type"]
+    if "response" in data:
+        snapshot = data["response"]
+        if kind == "response.in_progress" and acc and not snapshot.get("output"):
+            snapshot["output"] = acc["output"]
+        return snapshot
+
+    if "output_index" not in data:
+        return acc
+    if acc is None:
+        acc = {"output": []}
+    output = acc["output"]
+    index = data["output_index"]
+    if index > len(output):
+        return acc
+    if kind in {"response.output_item.added", "response.output_item.done"}:
+        if "item" in data:
+            output[index : index + 1] = [data["item"]]
+    elif kind in {
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.refusal.delta",
+        "response.refusal.done",
+        "response.content_part.added",
+        "response.content_part.done",
+    }:
+        if index == len(output):
+            output.append(
+                {
+                    "type": "message",
+                    "id": data["item_id"],
+                    "role": "assistant",
+                    "content": [],
+                }
+            )
+        parts = output[index]["content"]
+        part_index = data["content_index"]
+        if part_index > len(parts):
+            return acc
+        if "part" in data:
+            parts[part_index : part_index + 1] = [data["part"]]
+        else:
+            field = "refusal" if kind.startswith("response.refusal.") else "text"
+            if part_index == len(parts):
+                parts.append(
+                    {
+                        "type": "refusal" if field == "refusal" else "output_text",
+                        field: "",
+                    }
+                )
+            part = parts[part_index]
+            if "delta" in data:
+                part[field] += data["delta"]
+            else:
+                part[field] = data[field]
+    elif kind in {
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    }:
+        if index == len(output):
+            output.append(
+                {"type": "function_call", "id": data["item_id"], "arguments": ""}
+            )
+        if "delta" in data:
+            output[index]["arguments"] += data["delta"]
+        else:
+            output[index]["arguments"] = data["arguments"]
+    return acc
 
 
 # LiteLLM does so odd stuff with pydantic objects which result in our auto
@@ -120,8 +185,6 @@ def make_wrapper(settings: OpSettings, *, responses_api: bool = False) -> Callab
         op_kwargs = settings.model_dump()
         op = weave.op(fn, **op_kwargs)
         if responses_api:
-            from weave.integrations.openai.openai_sdk import openai_on_finish
-
             op._set_on_finish_handler(openai_on_finish)
         return _add_accumulator(
             op,  # type: ignore

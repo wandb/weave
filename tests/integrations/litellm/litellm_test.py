@@ -321,3 +321,26 @@ async def test_litellm_responses(
         usage = call.summary["usage"][response.model]
         assert usage["cache_read_input_tokens"] == 5
         assert usage["cache_creation_input_tokens"] == 2
+
+
+@pytest.mark.vcr("responses_stream.yaml")
+def test_litellm_responses_partial_stream(
+    client: weave.trace.weave_client.WeaveClient, patch_litellm: None
+) -> None:
+    stream = litellm.responses(
+        model="gpt-4o-2024-08-06",
+        input="Write a one-sentence bedtime story about a unicorn.",
+        stream=True,
+        api_key="DUMMY_API_KEY",
+    )
+    events = iter(stream)
+    created = next(events)
+    delta = next(events)
+    stream.close()
+
+    (call,) = client.get_calls()
+    assert created.response.output == []
+    assert call.output["status"] == "in_progress"
+    (message,) = call.output["output"]
+    assert message["id"] == delta.item_id
+    assert message["content"][0]["text"] == delta.delta == "Good night."

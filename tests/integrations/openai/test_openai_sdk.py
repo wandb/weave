@@ -6,12 +6,14 @@ import pytest
 
 import weave
 from weave.integrations.openai.openai_sdk import (
-    _normalize_openai_cache_tokens,
     create_wrapper_async,
     create_wrapper_sync,
-    openai_on_finish,
     openai_on_input_handler,
     serverless_inference_call_display_name,
+)
+from weave.integrations.openai.usage import (
+    _normalize_openai_cache_tokens,
+    openai_on_finish,
 )
 from weave.trace.autopatch import OpSettings
 from weave.trace.weave_client import WeaveClient
