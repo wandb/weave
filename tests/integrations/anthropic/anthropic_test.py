@@ -5,12 +5,19 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from anthropic import Anthropic, AsyncAnthropic
-from anthropic.types import Message, TextBlock, Usage
+from anthropic.lib.streaming._types import MessageStopEvent
+from anthropic.types import Message, RawMessageStopEvent, TextBlock, Usage
 from pydantic import BaseModel
+
+try:
+    from anthropic.lib.streaming._types import ParsedMessageStopEvent
+except ImportError:  # anthropic<0.77
+    ParsedMessageStopEvent = None  # type: ignore[assignment,misc]
 
 import weave
 from weave.integrations.anthropic.anthropic_sdk import (
     anthropic_on_finish,
+    anthropic_stream_accumulator,
     get_anthropic_patcher,
 )
 from weave.integrations.integration_utilities import op_name_from_call
@@ -1326,3 +1333,55 @@ def test_anthropic_on_finish_skips_child_rollup_summaries() -> None:
     assert call.summary == {
         "usage": {model: {"requests": 1, "input_tokens": 500, "output_tokens": 50}}
     }
+
+
+class _StopEventWithMessage(RawMessageStopEvent):
+    message: Message
+
+
+def _stream_message(msg_id: str) -> Message:
+    return Message(
+        id=msg_id,
+        type="message",
+        role="assistant",
+        model=model,
+        content=[TextBlock(type="text", text="Hello")],
+        stop_reason="end_turn",
+        stop_sequence=None,
+        usage=Usage(
+            input_tokens=41,
+            output_tokens=123,
+            cache_read_input_tokens=1900,
+            cache_creation_input_tokens=13,
+        ),
+    )
+
+
+def test_anthropic_stream_accumulator_handles_message_stop_variants() -> None:
+    """anthropic>=0.77 Messages.stream() yields a message_stop event that is not a MessageStopEvent."""
+    msg = _stream_message("msg_stream_1")
+    stop_event = _StopEventWithMessage(type="message_stop", message=msg)
+    assert not isinstance(stop_event, MessageStopEvent)
+
+    acc = anthropic_stream_accumulator(None, object())  # type: ignore[arg-type]
+    assert acc == ""
+    acc = anthropic_stream_accumulator(acc, stop_event)  # type: ignore[arg-type]
+    assert acc is msg
+    assert acc.usage.input_tokens == 41
+    assert acc.usage.output_tokens == 123
+
+    legacy_msg = _stream_message("msg_stream_2")
+    legacy_stop = MessageStopEvent(type="message_stop", message=legacy_msg)
+    assert anthropic_stream_accumulator(None, legacy_stop) is legacy_msg  # type: ignore[arg-type]
+
+    bare_stop = RawMessageStopEvent(type="message_stop")
+    assert anthropic_stream_accumulator(None, bare_stop) == ""  # type: ignore[arg-type]
+
+
+@pytest.mark.skipif(ParsedMessageStopEvent is None, reason="requires anthropic>=0.77")
+def test_anthropic_stream_accumulator_handles_parsed_message_stop_event() -> None:
+    msg = _stream_message("msg_stream_3")
+    stop_event = ParsedMessageStopEvent.model_construct(
+        type="message_stop", message=msg
+    )
+    assert anthropic_stream_accumulator(None, stop_event) is msg  # type: ignore[arg-type]

@@ -178,7 +178,10 @@ def anthropic_stream_accumulator(
 ) -> Message:
     if acc is None:
         acc = ""
-    if isinstance(value, (MessageStopEvent, BetaRawMessageStopEvent)):
+    if (
+        isinstance(value, (MessageStopEvent, BetaRawMessageStopEvent))
+        or getattr(value, "type", None) == "message_stop"
+    ) and getattr(value, "message", None) is not None:
         acc = value.message
     return acc
 
