@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import time
@@ -635,3 +636,73 @@ async def test_summary_counts_rows_the_model_failed_on(weave_active):
         "dict_score": {"correct": {"true_count": 1, "true_fraction": 0.5}},
         "model_latency": {"mean": pytest.approx(0, abs=LATENCY_TOL)},
     }
+
+
+@pytest.mark.asyncio
+async def test_scorer_exception_keeps_model_output_and_other_scores():
+    @weave.op
+    def model(q: str) -> dict:
+        return {"answer": q.upper()}
+
+    @weave.op
+    def good_scorer(output: dict) -> dict:
+        return {"valid": True}
+
+    @weave.op
+    def flaky_scorer(output: dict, q: str) -> dict:
+        if q == "b":
+            raise RuntimeError("judge rate limited")
+        return {"score": 1.0}
+
+    evaluation = Evaluation(
+        dataset=[{"q": "a"}, {"q": "b"}], scorers=[good_scorer, flaky_scorer]
+    )
+
+    rows = list((await evaluation.get_eval_results(model)).rows)
+    assert rows[1]["output"] == {"answer": "B"}
+    assert "model_latency" in rows[1]
+    assert rows[1]["scores"] == {"good_scorer": {"valid": True}, "flaky_scorer": {}}
+
+    summary = await evaluation.evaluate(model)
+    assert summary["good_scorer"]["valid"] == {"true_count": 2, "true_fraction": 1.0}
+    assert summary["flaky_scorer"]["score"] == {"mean": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_scorer_missing_output_param_still_raises():
+    @weave.op
+    def model(q: str) -> dict:
+        return {"answer": q.upper()}
+
+    @weave.op
+    def scorer_without_output(q: str) -> dict:
+        return {"valid": True}
+
+    evaluation = Evaluation(dataset=[{"q": "a"}], scorers=[scorer_without_output])
+    with pytest.raises(weave.trace.op.OpCallError):
+        await evaluation.evaluate(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [weave.trace.op.OpCallError, asyncio.CancelledError])
+async def test_scorer_failure_does_not_wait_for_siblings(error):
+    release = asyncio.Event()
+    tasks = []
+
+    @weave.op
+    async def slow(output):
+        tasks.append(asyncio.current_task())
+        await release.wait()
+        return True
+
+    @weave.op
+    async def fail(output):
+        raise error("scorer failed")
+
+    evaluation = Evaluation(dataset=dataset_rows[:1], scorers=[slow, fail])
+    try:
+        with pytest.raises(error):
+            await asyncio.wait_for(evaluation.evaluate(EvalModel()), timeout=5)
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
