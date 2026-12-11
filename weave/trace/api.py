@@ -212,16 +212,16 @@ def publish(
     else:
         save_name = obj.__class__.__name__
 
-    # If weave is disabled, return a dummy ref without making network calls
-    if should_disable_weave():
+    client = (
+        None if should_disable_weave() else weave_client_context.require_weave_client()
+    )
+    if client is None or client.is_disabled:
         return weave_client.ObjectRef(
             entity="DISABLED",
             project="DISABLED",
             name=save_name,
             _digest="DISABLED",
         )
-
-    client = weave_client_context.require_weave_client()
 
     ref = client._save_object(obj, save_name, "latest")
 

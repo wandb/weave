@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import logging
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import requests
@@ -23,6 +24,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExportResult
 from opentelemetry.util._once import Once
 
+import weave
 from weave.evaluation.otel_eval_linker import EvalLinkSpanProcessor
 from weave.trace import weave_init
 from weave.trace.otel_op_linker import OpLinkSpanProcessor
@@ -161,6 +163,61 @@ def test_conversation_tracing_reroute_reaches_send(
         (endpoint, "ent/proj-a", _basic("key-a"), "application/x-protobuf"),
         (endpoint, "ent/proj-b", _basic("key-b"), "application/x-protobuf"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("version_field", "incompatible_version"),
+    [
+        ("min_required_weave_python_version", "999.0.0"),
+        ("trace_server_version", "0.0.0"),
+    ],
+)
+def test_conversation_tracing_pauses_until_compatible_reinit(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    version_field: str,
+    incompatible_version: str,
+    versioned_trace_server: tuple[dict[str, str], Mock, Mock],
+) -> None:
+    server_info, _, _ = versioned_trace_server
+    compatible_version = server_info[version_field]
+    weave.init("ent/original")
+    provider = otel_trace.get_tracer_provider()
+    assert isinstance(provider, TracerProvider)
+    sent = _capture_sends(monkeypatch)
+    endpoint = otel_traces_endpoint(_TRACE_SERVER_URL)
+
+    try:
+        with weave.Conversation() as conversation, conversation.start_turn():
+            pass
+        assert provider.force_flush()
+        assert [
+            (request.url, request.headers["project_id"]) for request, _ in sent
+        ] == [(endpoint, "ent/original")]
+        sent.clear()
+
+        server_info[version_field] = incompatible_version
+        assert weave.init("other-ent/rejected").is_disabled
+        with weave.Conversation() as conversation, conversation.start_turn():
+            pass
+        assert weave.log_turn(conversation_id="disabled").span_count == 0
+        assert weave.log_conversation(turns=[weave.Turn()]).span_count == 0
+        assert provider.force_flush()
+        assert sent == []
+
+        server_info[version_field] = compatible_version
+        weave.init("other-ent/recovered")
+        with weave.Conversation() as conversation, conversation.start_turn():
+            pass
+        assert weave.log_turn(conversation_id="recovered").span_count == 1
+        assert weave.log_conversation(turns=[weave.Turn()]).span_count == 1
+        assert provider.force_flush()
+        assert sent
+        assert {
+            (request.url, request.headers["project_id"]) for request, _ in sent
+        } == {(endpoint, "other-ent/recovered")}
+    finally:
+        provider.shutdown()
 
 
 def test_conversation_tracing_reroutes_credentials_on_reinit(
