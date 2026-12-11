@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import asyncio
 import importlib
+import inspect
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -224,7 +224,7 @@ class AnthropicIteratorWrapper(_IteratorWrapper):
 
     def get_final_message(self) -> Message | Coroutine[Any, Any, Message]:
         underlying = self._iterator_or_ctx_manager.get_final_message  # type: ignore
-        if asyncio.iscoroutinefunction(underlying):
+        if inspect.iscoroutinefunction(underlying):
 
             async def _async() -> Message:
                 message = await underlying()
@@ -238,7 +238,7 @@ class AnthropicIteratorWrapper(_IteratorWrapper):
 
     def get_final_text(self) -> str | Coroutine[Any, Any, str]:
         underlying_text = self._iterator_or_ctx_manager.get_final_text  # type: ignore
-        if asyncio.iscoroutinefunction(underlying_text):
+        if inspect.iscoroutinefunction(underlying_text):
 
             async def _async() -> str:
                 await self.get_final_message()  # type: ignore[misc]

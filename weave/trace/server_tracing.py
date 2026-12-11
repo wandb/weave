@@ -29,7 +29,6 @@ Contract for `traced_generator(name)`:
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -104,7 +103,7 @@ def traced(name: str) -> Callable[[F], F]:
     def deco(fn: F) -> F:
         _reject_unsupported_shape(fn, "@traced", allow="sync, async")
 
-        if asyncio.iscoroutinefunction(fn):
+        if inspect.iscoroutinefunction(fn):
 
             @wraps(fn)
             async def awrap(*args: Any, **kwargs: Any) -> Any:
