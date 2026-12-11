@@ -141,6 +141,18 @@ def _encode_object_record(
     return res
 
 
+def _encode_dict_key(key: Any) -> Any:
+    if isinstance(key, (str, int, float, bool, bytes)) or key is None:
+        return key
+    if isinstance(key, tuple):
+        return tuple(_encode_dict_key(item) for item in key)
+    from enum import Enum
+
+    if isinstance(key, Enum):
+        return key
+    return stringify(key)
+
+
 def _encode_container(
     obj: Any, project_id: str, client: WeaveClient, use_dictify: bool
 ) -> Any:
@@ -152,7 +164,10 @@ def _encode_container(
     if isinstance(obj, (list, tuple)):
         return [to_json(v, project_id, client, use_dictify) for v in obj]
     if isinstance(obj, dict):
-        return {k: to_json(v, project_id, client, use_dictify) for k, v in obj.items()}
+        return {
+            _encode_dict_key(k): to_json(v, project_id, client, use_dictify)
+            for k, v in obj.items()
+        }
     return _MISS
 
 
