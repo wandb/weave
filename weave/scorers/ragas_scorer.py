@@ -63,6 +63,8 @@ class ContextEntityRecallScorer(LLMScorer):
             messages=[{"role": "user", "content": prompt}],
             response_format=EntityExtractionResponse,
             model=self.model_id,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
         )
         response = EntityExtractionResponse.model_validate_json(
             response.choices[0].message.content
@@ -139,6 +141,8 @@ class ContextRelevancyScorer(LLMScorer):
             messages=[{"role": "user", "content": prompt}],
             response_format=RelevancyResponse,
             model=self.model_id,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
         )
         response = RelevancyResponse.model_validate_json(
             response.choices[0].message.content
