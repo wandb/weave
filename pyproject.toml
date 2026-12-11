@@ -35,6 +35,7 @@ classifiers = [
 requires-python = ">=3.10"
 dynamic = ["version"]
 dependencies = [
+  "filelock>=3.20.3,<4", # Serialize federated credential-cache updates across processes.
   "sentry-sdk>=2.0.0,<3.0.0",
   "pydantic>=2.0.0",
   "packaging>=21.0",                      # For version parsing in integrations
