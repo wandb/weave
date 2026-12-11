@@ -8,12 +8,18 @@ import os
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import httpx
+from filelock import FileLock
+from requests import PreparedRequest, Response
+from requests.cookies import RequestsCookieJar
+from requests.utils import rewind_body
+from typing_extensions import Unpack
 
 from weave.compat.wandb.wandb_thin.errors import AuthenticationError
 from weave.trace import env
@@ -25,6 +31,7 @@ DEFAULT_CREDENTIALS_FILE = Path("~/.config/wandb/credentials.json").expanduser()
 EXPIRES_AT_FORMAT = "%Y-%m-%d %H:%M:%S"
 IDENTITY_TOKEN_FILE_ENV = "WANDB_IDENTITY_TOKEN_FILE"
 TOKEN_EXCHANGE_FAILURE_COOLDOWN_SECONDS = 30
+CREDENTIALS_FILE_LOCK_TIMEOUT_SECONDS = 5
 TOKEN_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 TOKEN_REFRESH_SKEW = timedelta(minutes=5)
 WANDB_API_BASIC_USERNAME = "api"
@@ -39,6 +46,10 @@ class WandbCredentials(ABC):
 
     @abstractmethod
     def wal_seed(self) -> str: ...
+
+    def invalidate(self, token: str) -> None:
+        """Discard a rejected token if the credentials cache it."""
+        return None
 
     def httpx_auth(self) -> httpx.Auth:
         return _WandbHttpxAuth(self)
@@ -75,7 +86,12 @@ class IdentityTokenCredentials(WandbCredentials):
         self.token_file = token_file
         self.credentials_file = credentials_file
         self._lock = threading.Lock()
+        self._credentials_file_lock = FileLock(
+            f"{credentials_file}.lock",
+            timeout=CREDENTIALS_FILE_LOCK_TIMEOUT_SECONDS,
+        )
         self._cached_access_token: tuple[str, datetime] | None = None
+        self._rejected_file_token: str | None = None
         self._credentials_write_warning_emitted = False
         self._exchange_failure: tuple[float, str] | None = None
 
@@ -87,6 +103,20 @@ class IdentityTokenCredentials(WandbCredentials):
 
     def wal_seed(self) -> str:
         return f"{self.base_url}\0{self.token_file.expanduser().resolve()}"
+
+    def invalidate(self, token: str) -> None:
+        """Discard the rejected token without removing a newer cached token."""
+        with self._lock:
+            if self._cached_access_token and self._cached_access_token[0] == token:
+                self._cached_access_token = None
+            try:
+                self._drop_cached_token_from_file(token)
+            except OSError:
+                # Keep a rejected on-disk token out of the in-process cache.
+                entry = self._read_credentials_entry()
+                if entry.get("access_token") == token:
+                    self._rejected_file_token = token
+                self._warn_credentials_write_failed()
 
     def access_token(self) -> str:
         with self._lock:
@@ -111,13 +141,7 @@ class IdentityTokenCredentials(WandbCredentials):
             try:
                 self._write_cached_token(token, expires_at)
             except OSError:
-                if not self._credentials_write_warning_emitted:
-                    logger.warning(
-                        "Unable to persist W&B access token to %s; "
-                        "using in-process caching",
-                        self.credentials_file,
-                    )
-                    self._credentials_write_warning_emitted = True
+                self._warn_credentials_write_failed()
             return token
 
     def _read_cached_token(self) -> str | None:
@@ -127,20 +151,10 @@ class IdentityTokenCredentials(WandbCredentials):
                 return cached_token
             self._cached_access_token = None
 
-        try:
-            data = json.loads(self.credentials_file.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return None
-
-        if not isinstance(data, dict):
-            return None
-        all_credentials = data.get("credentials")
-        if not isinstance(all_credentials, dict):
-            return None
-        credentials = all_credentials.get(self.base_url)
-        if not isinstance(credentials, dict):
-            return None
+        credentials = self._read_credentials_entry()
         token = credentials.get("access_token")
+        if token == self._rejected_file_token:
+            return None
         expires_at_value = credentials.get("expires_at")
         if not isinstance(token, str) or not isinstance(expires_at_value, str):
             return None
@@ -201,25 +215,72 @@ class IdentityTokenCredentials(WandbCredentials):
         return token, datetime.now(timezone.utc) + timedelta(seconds=expires_in)
 
     def _write_cached_token(self, token: str, expires_at: datetime) -> None:
-        data: dict[str, Any] = {"credentials": {}}
+        """Persist this host's token while serializing cooperating cache writers."""
+        with self._credentials_file_lock:
+            data = self._read_credentials_file()
+            credentials = data.get("credentials")
+            if not isinstance(credentials, dict):
+                credentials = {}
+                data["credentials"] = credentials
+            credentials[self.base_url] = {
+                "access_token": token,
+                "expires_at": expires_at.astimezone(timezone.utc).strftime(
+                    EXPIRES_AT_FORMAT
+                ),
+            }
+            self._replace_credentials_file(data)
+        self._rejected_file_token = None
+
+    def _drop_cached_token_from_file(self, token: str) -> None:
+        """Remove this host's entry only if it still contains the rejected token."""
+        with self._credentials_file_lock:
+            data = self._read_credentials_file()
+            entries = data.get("credentials")
+            if not isinstance(entries, dict):
+                return
+            entry = entries.get(self.base_url)
+            if not isinstance(entry, dict):
+                return
+            if entry.get("access_token") != token:
+                return
+
+            del entries[self.base_url]
+            self._replace_credentials_file(data)
+
+    def _read_credentials_entry(self) -> dict[str, object]:
+        """Read this host's entry, treating missing or malformed data as empty."""
+        entries = self._read_credentials_file().get("credentials")
+        if not isinstance(entries, dict):
+            return {}
+        entry = entries.get(self.base_url)
+        if not isinstance(entry, dict):
+            return {}
+
+        return entry
+
+    def _read_credentials_file(self) -> dict[str, object]:
+        """Read the atomically replaced cache, treating unreadable data as empty."""
         try:
-            existing = json.loads(self.credentials_file.read_text(encoding="utf-8"))
-            if isinstance(existing, dict):
-                data = existing
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            pass
+            data = json.loads(self.credentials_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
 
-        credentials = data.setdefault("credentials", {})
-        if not isinstance(credentials, dict):
-            credentials = {}
-            data["credentials"] = credentials
-        credentials[self.base_url] = {
-            "access_token": token,
-            "expires_at": expires_at.astimezone(timezone.utc).strftime(
-                EXPIRES_AT_FORMAT
-            ),
-        }
+        return data
 
+    def _warn_credentials_write_failed(self) -> None:
+        """Warn once that credential persistence is falling back to memory."""
+        if self._credentials_write_warning_emitted:
+            return
+        logger.warning(
+            "Unable to persist W&B access token to %s; using in-process caching",
+            self.credentials_file,
+        )
+        self._credentials_write_warning_emitted = True
+
+    def _replace_credentials_file(self, data: dict[str, object]) -> None:
+        """Atomically replace the cache while the caller holds its file lock."""
         self.credentials_file.parent.mkdir(parents=True, exist_ok=True)
         temporary_file = self.credentials_file.with_name(
             f".{self.credentials_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -238,21 +299,84 @@ class IdentityTokenCredentials(WandbCredentials):
 class _WandbHttpxAuth(httpx.Auth):
     def __init__(self, credentials: WandbCredentials) -> None:
         self._credentials = credentials
+        self.requires_request_body = isinstance(credentials, IdentityTokenCredentials)
 
     def auth_flow(
         self, request: httpx.Request
     ) -> Generator[httpx.Request, httpx.Response, None]:
+        authorization = self._credentials.authorization_header()
+        request.headers["Authorization"] = authorization
+        response = yield request
+        if response.status_code != HTTPStatus.UNAUTHORIZED:
+            return
+        if not isinstance(self._credentials, IdentityTokenCredentials):
+            return
+        if response.request.headers.get("Authorization") != authorization:
+            return
+
+        self._credentials.invalidate(authorization.removeprefix("Bearer "))
         request.headers["Authorization"] = self._credentials.authorization_header()
         yield request
+
+
+class _RequestsSendOptions(TypedDict, total=False):
+    stream: bool
+    timeout: float | tuple[float, float] | tuple[float, None] | None
+    verify: bool | str
+    cert: bytes | str | tuple[bytes | str, bytes | str] | None
+    proxies: Mapping[str, str] | None
 
 
 class _WandbRequestsAuth:
     def __init__(self, credentials: WandbCredentials) -> None:
         self._credentials = credentials
 
-    def __call__(self, request: Any) -> Any:
-        request.headers["Authorization"] = self._credentials.authorization_header()
+    def __call__(self, request: PreparedRequest) -> PreparedRequest:
+        authorization = self._credentials.authorization_header()
+        request.headers["Authorization"] = authorization
+        if isinstance(self._credentials, IdentityTokenCredentials):
+            retry = functools.partial(
+                self._retry_unauthorized, authorization=authorization
+            )
+            request.hooks["response"].append(retry)
+
         return request
+
+    def _retry_unauthorized(
+        self,
+        response: Response,
+        *,
+        authorization: str,
+        **kwargs: Unpack[_RequestsSendOptions],
+    ) -> Response:
+        """Refresh rejected credentials and replay once after closing the response.
+
+        Seekable bodies are rewound. Sending through the adapter bypasses
+        response hooks so another 401 cannot recursively retry.
+        """
+        if response.status_code != HTTPStatus.UNAUTHORIZED:
+            return response
+        if response.request.headers.get("Authorization") != authorization:
+            return response
+
+        self._credentials.invalidate(authorization.removeprefix("Bearer "))
+        request = response.request.copy()
+        if getattr(request, "_body_position", None) is not None:
+            rewind_body(request)
+
+        _ = response.content
+        response.close()
+        cookies = getattr(request, "_cookies", None)
+        if isinstance(cookies, RequestsCookieJar):
+            cookies.update(response.cookies)
+            request.headers.pop("Cookie", None)
+            request.prepare_cookies(cookies)
+        request.headers["Authorization"] = self._credentials.authorization_header()
+        # Adapter sends bypass response hooks, so the retry cannot recurse.
+        retry = response.connection.send(request, **kwargs)
+        retry.history.append(response)
+
+        return retry
 
 
 @functools.cache
