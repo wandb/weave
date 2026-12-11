@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 from pydantic import BaseModel
 
@@ -68,6 +70,31 @@ async def test_context_entity_recall_scorer_score(context_entity_recall_scorer):
     assert isinstance(result, dict)
     assert "recall" in result
     assert result["recall"] == 1.0  # Assuming full recall in mock response
+
+
+@pytest.mark.asyncio
+async def test_context_entity_recall_counts_each_reference_entity_once(monkeypatch):
+    response_contents = iter(
+        (
+            '{"entities": ["Paris", "Paris", "France"]}',
+            '{"entities": ["Paris", "France"]}',
+        )
+    )
+
+    async def extract_response(*args, **kwargs):
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=next(response_contents))
+                )
+            ]
+        )
+
+    monkeypatch.setattr(ContextEntityRecallScorer, "_acompletion", extract_response)
+    result = await ContextEntityRecallScorer().score(
+        output="Paris, France. The answer is Paris.", context="Paris is in France."
+    )
+    assert result == {"recall": 1.0}
 
 
 @pytest.mark.asyncio

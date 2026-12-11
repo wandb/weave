@@ -73,12 +73,12 @@ class ContextEntityRecallScorer(LLMScorer):
 
     @weave.op
     async def score(self, *, output: str, context: str, **kwargs: Any) -> dict:
-        expected_entities = await self._extract_entities(output)
+        expected_entities = set(await self._extract_entities(output))
         context_entities = await self._extract_entities(context)
         # Calculate recall
         if not expected_entities:
             return {"recall": 0.0}
-        matches = set(expected_entities) & set(context_entities)
+        matches = expected_entities.intersection(context_entities)
         recall = len(matches) / len(expected_entities)
         return {"recall": recall}
 
