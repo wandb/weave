@@ -13,6 +13,10 @@ from weave.scorers import ValidJSONScorer
         ('{"person": {"name": "John", "age": 30}, "city": "New York"}', True),
         ("{}", True),
         ("[]", True),
+        ("NaN", False),
+        ('{"score": Infinity}', False),
+        ("[0, -Infinity]", False),
+        ('{"score": "NaN", "number": 1e400, "fallback": null}', True),
     ],
 )
 def test_json_scorer(output, expected_result):
