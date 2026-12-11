@@ -171,6 +171,11 @@ plugin keeps a map of open tool spans.
 
 If `sdks/node/node_modules` is missing, run `pnpm install --frozen-lockfile` in `sdks/node` first. Do not use `npm install`; this SDK is pinned to pnpm.
 
+## Python integrations
+
+LiteLLM streams its own Responses event types. Lifecycle events carry a full
+response snapshot with the provider's output and available token usage.
+
 ## Python Testing Guidelines
 
 ### Test Framework

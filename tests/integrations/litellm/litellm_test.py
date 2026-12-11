@@ -7,6 +7,7 @@ import pytest
 from packaging.version import parse as version_parse
 
 import weave
+from weave.integrations.integration_utilities import op_name_from_ref
 from weave.integrations.litellm.litellm import get_litellm_patcher
 from weave.integrations.openai.openai_sdk import get_openai_patcher
 
@@ -264,3 +265,82 @@ def test_model_predict(weave_active, patch_litellm: None) -> None:
     assert d["prompt_tokens_details"]["cached_tokens"] == 0
     assert d["completion_tokens"] == 10
     assert d["total_tokens"] == 38
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.vcr("responses_stream.yaml")),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_litellm_responses(
+    client: weave.trace.weave_client.WeaveClient,
+    patch_litellm: None,
+    stream: bool,
+    asynchronous: bool,
+) -> None:
+    kwargs = {
+        "model": "gpt-4o-2024-08-06",
+        "input": "Write a one-sentence bedtime story about a unicorn.",
+        "stream": stream,
+        "api_key": "DUMMY_API_KEY",
+    }
+    if not stream:
+        kwargs["mock_response"] = "Good night."
+    with weave.attributes({"example": "bedtime"}):
+        if asynchronous:
+            response = await litellm.aresponses(**kwargs)
+        else:
+            response = litellm.responses(**kwargs)
+        if stream:
+            events = (
+                [event async for event in response] if asynchronous else list(response)
+            )
+            assert [event.type for event in events] == [
+                "response.created",
+                "response.output_text.delta",
+                "response.completed",
+            ]
+            response = events[-1].response
+
+    (call,) = client.get_calls()
+    assert op_name_from_ref(call.op_name) == (
+        "litellm.aresponses" if asynchronous else "litellm.responses"
+    )
+    assert call.attributes["example"] == "bedtime"
+    assert call.attributes["integration"]["name"] == "litellm"
+    assert call.inputs["input"] == kwargs["input"]
+    assert call.ended_at is not None
+    assert call.exception is None
+    assert call.output == response.model_dump(exclude_none=True)
+    assert call.output["usage"]["total_tokens"] > 0
+    if stream:
+        usage = call.summary["usage"][response.model]
+        assert usage["cache_read_input_tokens"] == 5
+        assert usage["cache_creation_input_tokens"] == 2
+
+
+@pytest.mark.vcr("responses_stream.yaml")
+def test_litellm_responses_partial_stream(
+    client: weave.trace.weave_client.WeaveClient, patch_litellm: None
+) -> None:
+    stream = litellm.responses(
+        model="gpt-4o-2024-08-06",
+        input="Write a one-sentence bedtime story about a unicorn.",
+        stream=True,
+        api_key="DUMMY_API_KEY",
+    )
+    events = iter(stream)
+    created = next(events)
+    delta = next(events)
+    stream.close()
+
+    (call,) = client.get_calls()
+    assert created.response.output == []
+    assert call.output["status"] == "in_progress"
+    (message,) = call.output["output"]
+    assert message["id"] == delta.item_id
+    assert message["content"][0]["text"] == delta.delta == "Good night."
