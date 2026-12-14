@@ -17,7 +17,6 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import (
     ChoiceDeltaFunctionCall,
     ChoiceDeltaToolCall,
-    ChoiceDeltaToolCallFunction,
 )
 from openai.types.chat.chat_completion_message import FunctionCall
 from openai.types.chat.chat_completion_message_tool_call import (
@@ -266,50 +265,45 @@ def openai_accumulator(
                         chunk_choice.delta.function_call.arguments
                     )
 
-            # tool calls
-            if chunk_choice.delta.tool_calls:
+            # tool calls: a chunk may carry several calls (Ollama, vLLM), and
+            # servers that send a whole call at once put its arguments in the
+            # first delta, so every delta is merged field by field.
+            for tool_call_delta in chunk_choice.delta.tool_calls or []:
                 if choice["delta"]["tool_calls"] is None:
                     choice["delta"]["tool_calls"] = []
-                    tool_call_delta = chunk_choice.delta.tool_calls[
-                        0
-                    ]  # when streaming, we get one
-                    choice["delta"]["tool_calls"].append(  # type: ignore
-                        ChoiceDeltaToolCall(
-                            id=tool_call_delta.id,
-                            index=tool_call_delta.index,
-                            function=ChoiceDeltaToolCallFunction(
-                                name=tool_call_delta.function.name,  # type: ignore
-                                arguments="",
-                            ),
-                            type=tool_call_delta.type,
-                        )
+                tool_calls = choice["delta"]["tool_calls"]
+                index = tool_call_delta.index
+                if index is None:
+                    # Gemini sends parallel calls whole and without an index.
+                    index = next(
+                        (
+                            i
+                            for i, call in enumerate(tool_calls)
+                            if tool_call_delta.id and call["id"] == tool_call_delta.id
+                        ),
+                        len(tool_calls),
                     )
-                else:
-                    tool_call_delta = chunk_choice.delta.tool_calls[0]
-                    if tool_call_delta.index > len(choice["delta"]["tool_calls"]) - 1:
-                        choice["delta"]["tool_calls"].append(
-                            ChoiceDeltaToolCall(
-                                index=tool_call_delta.index,
-                                function=ChoiceDeltaToolCallFunction(
-                                    name=None,
-                                    arguments="",
-                                ),
-                            ).model_dump()
+                while len(tool_calls) <= index:
+                    tool_calls.append(
+                        {
+                            "index": len(tool_calls),
+                            "id": None,
+                            "type": None,
+                            "function": {"name": None, "arguments": ""},
+                        }
+                    )
+                tool_call = tool_calls[index]
+                if tool_call_delta.id is not None:
+                    tool_call["id"] = tool_call_delta.id
+                if tool_call_delta.type is not None:
+                    tool_call["type"] = tool_call_delta.type
+                if tool_call_delta.function is not None:
+                    if tool_call_delta.function.name is not None:
+                        tool_call["function"]["name"] = tool_call_delta.function.name
+                    if tool_call_delta.function.arguments is not None:
+                        tool_call["function"]["arguments"] += (
+                            tool_call_delta.function.arguments
                         )
-                    tool_call = choice["delta"]["tool_calls"][tool_call_delta.index]
-                    if tool_call_delta.id is not None:
-                        tool_call["id"] = tool_call_delta.id
-                    if tool_call_delta.type is not None:
-                        tool_call["type"] = tool_call_delta.type
-                    if tool_call_delta.function is not None:
-                        if tool_call_delta.function.name is not None:
-                            tool_call["function"]["name"] = (
-                                tool_call_delta.function.name
-                            )
-                        if tool_call_delta.function.arguments is not None:
-                            tool_call["function"]["arguments"] += (
-                                tool_call_delta.function.arguments
-                            )
 
         return acc_choices
 

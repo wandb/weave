@@ -3,12 +3,14 @@ from functools import partial
 from unittest.mock import Mock
 
 import pytest
+from openai.types.chat import ChatCompletionChunk
 
 import weave
 from weave.integrations.openai.openai_sdk import (
     _normalize_openai_cache_tokens,
     create_wrapper_async,
     create_wrapper_sync,
+    openai_accumulator,
     openai_on_finish,
     openai_on_input_handler,
     serverless_inference_call_display_name,
@@ -461,3 +463,66 @@ async def test_stream_options_not_injected_for_non_openai_base_url_async() -> No
     await wrapped(DummyCompletion("https://api.mistral.ai"), stream=True)
 
     assert "stream_options" not in captured
+
+
+def _tool_call_chunk(*tool_calls: dict) -> ChatCompletionChunk:
+    # construct() skips validation, as the SDK does for streamed chunks, so a
+    # delta without an index (Gemini) gets through like it does in production.
+    return ChatCompletionChunk.construct(
+        id="chunk",
+        created=0,
+        model="m",
+        object="chat.completion.chunk",
+        choices=[{"index": 0, "delta": {"tool_calls": list(tool_calls)}}],
+    )
+
+
+def _call(city: str, **fields) -> dict:
+    return {
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": f'{{"city": "{city}"}}'},
+        **fields,
+    }
+
+
+def _accumulated_tool_calls(*chunks: ChatCompletionChunk) -> list[tuple]:
+    acc = None
+    for chunk in chunks:
+        acc = openai_accumulator(acc, chunk)
+    return [
+        (call.index, call.id, call.function.name, call.function.arguments)
+        for call in acc.choices[0].delta.tool_calls
+    ]
+
+
+PARIS = (0, "call_paris", "get_weather", '{"city": "Paris"}')
+LONDON = (1, "call_london", "get_weather", '{"city": "London"}')
+
+
+def test_openai_accumulator_keeps_parallel_tool_calls_in_one_chunk() -> None:
+    # Ollama and vLLM send several whole calls in one chunk.
+    chunk = _tool_call_chunk(
+        _call("Paris", index=0, id="call_paris"),
+        _call("London", index=1, id="call_london"),
+    )
+    assert _accumulated_tool_calls(chunk) == [PARIS, LONDON]
+
+
+def test_openai_accumulator_merges_incremental_tool_call_arguments() -> None:
+    first = _call("", index=0, id="call_paris")
+    first["function"]["arguments"] = ""
+    chunks = [
+        _tool_call_chunk(first),
+        _tool_call_chunk({"index": 0, "function": {"arguments": '{"city": '}}),
+        _tool_call_chunk({"index": 0, "function": {"arguments": '"Paris"}'}}),
+    ]
+    assert _accumulated_tool_calls(*chunks) == [PARIS]
+
+
+def test_openai_accumulator_places_tool_calls_without_index() -> None:
+    # Gemini's OpenAI-compatible endpoint sends parallel calls without an index.
+    chunks = [
+        _tool_call_chunk(_call("Paris", id="call_paris")),
+        _tool_call_chunk(_call("London", id="call_london")),
+    ]
+    assert _accumulated_tool_calls(*chunks) == [PARIS, LONDON]
