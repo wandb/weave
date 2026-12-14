@@ -430,3 +430,92 @@ async def test_cohere_async_stream_v2(
     assert output.usage.billed_units.output_tokens == 15.0
     assert output.usage.tokens.input_tokens == 65.0
     assert output.usage.tokens.output_tokens == 15.0
+
+
+def test_cohere_accumulator_v2_keeps_tool_plan_and_calls() -> None:
+    from functools import reduce
+
+    from cohere.types import (
+        ChatMessageEndEventDelta,
+        ChatToolCallDeltaEventDelta,
+        ChatToolCallDeltaEventDeltaMessage,
+        ChatToolCallDeltaEventDeltaMessageToolCalls,
+        ChatToolCallDeltaEventDeltaMessageToolCallsFunction,
+        ChatToolCallStartEventDelta,
+        ChatToolCallStartEventDeltaMessage,
+        ChatToolPlanDeltaEventDelta,
+        ChatToolPlanDeltaEventDeltaMessage,
+        ToolCallV2,
+        ToolCallV2Function,
+    )
+    from cohere.v2.types import (
+        MessageEndV2ChatStreamResponse,
+        ToolCallDeltaV2ChatStreamResponse,
+        ToolCallEndV2ChatStreamResponse,
+        ToolCallStartV2ChatStreamResponse,
+        ToolPlanDeltaV2ChatStreamResponse,
+    )
+
+    from weave.integrations.cohere.cohere_sdk import cohere_accumulator_v2
+
+    def plan(text: str) -> ToolPlanDeltaV2ChatStreamResponse:
+        return ToolPlanDeltaV2ChatStreamResponse(
+            delta=ChatToolPlanDeltaEventDelta(
+                message=ChatToolPlanDeltaEventDeltaMessage(tool_plan=text)
+            )
+        )
+
+    def start(index: int, name: str) -> ToolCallStartV2ChatStreamResponse:
+        return ToolCallStartV2ChatStreamResponse(
+            index=index,
+            delta=ChatToolCallStartEventDelta(
+                message=ChatToolCallStartEventDeltaMessage(
+                    tool_calls=ToolCallV2(
+                        id=f"call_{index}",
+                        type="function",
+                        function=ToolCallV2Function(name=name, arguments=""),
+                    )
+                )
+            ),
+        )
+
+    def args(index: int, text: str) -> ToolCallDeltaV2ChatStreamResponse:
+        return ToolCallDeltaV2ChatStreamResponse(
+            index=index,
+            delta=ChatToolCallDeltaEventDelta(
+                message=ChatToolCallDeltaEventDeltaMessage(
+                    tool_calls=ChatToolCallDeltaEventDeltaMessageToolCalls(
+                        function=ChatToolCallDeltaEventDeltaMessageToolCallsFunction(
+                            arguments=text
+                        )
+                    )
+                )
+            ),
+        )
+
+    events = [
+        plan("I will look up "),
+        plan("both cities."),
+        start(0, "get_weather"),
+        args(0, '{"city": '),
+        args(0, '"Paris"}'),
+        ToolCallEndV2ChatStreamResponse(index=0),
+        start(1, "get_weather"),
+        args(1, '{"city": "Rome"}'),
+        ToolCallEndV2ChatStreamResponse(index=1),
+        MessageEndV2ChatStreamResponse(
+            delta=ChatMessageEndEventDelta(finish_reason="TOOL_CALL")
+        ),
+    ]
+    acc = reduce(cohere_accumulator_v2, events, None)
+
+    assert acc.message.tool_plan == "I will look up both cities."
+    assert [
+        (c.id, c.function.name, c.function.arguments) for c in acc.message.tool_calls
+    ] == [
+        ("call_0", "get_weather", '{"city": "Paris"}'),
+        ("call_1", "get_weather", '{"city": "Rome"}'),
+    ]
+    assert acc.finish_reason == "TOOL_CALL"
+    # The streamed start event must not be mutated by later argument deltas.
+    assert events[2].delta.message.tool_calls.function.arguments == ""
