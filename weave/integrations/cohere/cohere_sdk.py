@@ -10,6 +10,8 @@ from cohere.types.assistant_message_response_content_item import (
     TextAssistantMessageResponseContentItem,
 )
 from cohere.types.non_streamed_chat_response import NonStreamedChatResponse
+from cohere.types.tool_call_v2 import ToolCallV2
+from cohere.types.tool_call_v2function import ToolCallV2Function
 from cohere.types.usage import Usage
 from cohere.v2.types.v2chat_response import V2ChatResponse
 
@@ -109,6 +111,34 @@ def cohere_accumulator_v2(acc: V2ChatResponse | None, value: Any) -> V2ChatRespo
             current_item = acc.message.content[value.index]  # type: ignore
             if hasattr(current_item, "text"):
                 current_item.text += value.delta.message.content.text
+
+    elif value.type == "tool-plan-delta":
+        acc.message.tool_plan = (acc.message.tool_plan or "") + (
+            value.delta.message.tool_plan or ""
+        )
+
+    elif value.type == "tool-call-start":
+        # Copy the call so later argument deltas don't mutate the streamed event.
+        call = value.delta.message.tool_calls
+        fn = call.function
+        acc.message.tool_calls = [
+            *(acc.message.tool_calls or []),
+            ToolCallV2(
+                id=call.id,
+                type=call.type,
+                function=ToolCallV2Function(
+                    name=fn.name if fn else None,
+                    arguments=(fn.arguments if fn else None) or "",
+                ),
+            ),
+        ]
+
+    elif value.type == "tool-call-delta":
+        # Tool call events are indexed by tool call, in the order they started.
+        calls = acc.message.tool_calls or []
+        fn = value.delta.message.tool_calls.function
+        if fn and fn.arguments and value.index < len(calls):
+            calls[value.index].function.arguments += fn.arguments  # type: ignore
 
     elif value.type == "message-end":
         if hasattr(value, "delta") and hasattr(value.delta, "finish_reason"):
