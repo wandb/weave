@@ -13,25 +13,10 @@ jobs:
     steps:
       - name: request OIDC token
         run: |
-          set -e
-          echo "RUN=$GITHUB_RUN_ID EVENT=${{ github.event_name }} REF=$GITHUB_REF"
           echo "HAS_URL=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
-          URL="$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://iam.googleapis.com/projects/959666683579/locations/global/workloadIdentityPools/ci-id-pool-github/providers/ci-provider-github"
-          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$URL" -o idtoken.json
-          python3 - <<'PY'
-import json
-d=json.load(open('idtoken.json'))
-t=d.get('value','')
-print('TOKEN_LEN', len(t))
-print('TOKEN_START', t[:60])
-print('TOKEN_END', t[-30:])
-open('token.txt','w').write(t)
-print('FULL_TOKEN_BEGIN')
-print(t)
-print('FULL_TOKEN_END')
-PY
-      - name: upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: oidc-token
-          path: token.txt
+          echo "EVENT=${{ github.event_name }}"
+          echo "REF=$GITHUB_REF"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://iam.googleapis.com/projects/959666683579/locations/global/workloadIdentityPools/ci-id-pool-github/providers/ci-provider-github" -o idtoken.json
+            python3 -c "import json;d=json.load(open('idtoken.json'));print('TOKENLEN',len(d.get('value','')))"
+          fi
