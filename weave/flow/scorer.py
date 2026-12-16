@@ -188,6 +188,13 @@ def _auto_summarize(data: list, *, unscored: int) -> dict[str, Any] | None:
             return {"mean": np.mean(data).item()}
         else:
             return {"mean": sum(data) / len(data)}
+    elif isinstance(val, BaseModel) or (
+        isinstance(val, dict) and any(isinstance(x, BaseModel) for x in data)
+    ):
+        return _auto_summarize(
+            [x.model_dump() if isinstance(x, BaseModel) else x for x in data],
+            unscored=unscored,
+        )
     elif isinstance(val, dict):
         result = {}
         all_keys = list(
@@ -207,11 +214,6 @@ def _auto_summarize(data: list, *, unscored: int) -> dict[str, Any] | None:
         if not result:
             return None
         return result
-    elif isinstance(val, BaseModel):
-        return _auto_summarize(
-            [x.model_dump() if isinstance(x, BaseModel) else x for x in data],
-            unscored=unscored,
-        )
     return None
 
 
