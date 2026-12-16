@@ -11,6 +11,7 @@ attributes when used as context managers.
 from __future__ import annotations
 
 import logging
+import traceback
 import types
 import uuid
 from contextvars import ContextVar, Token
@@ -163,6 +164,22 @@ def _hide_error_message(error: BaseException) -> None:
         scope.append((error, attributes))
 
 
+def _has_private_cause(error: BaseException, scope: _ErrorScope) -> bool:
+    # Python includes both explicit causes and implicit context in tracebacks.
+    seen: set[int] = set()
+    while id(error) not in seen:
+        seen.add(id(error))
+        cause = error.__cause__
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        if cause is None:
+            return False
+        if any(cause is private for private, _ in scope):
+            return True
+        error = cause
+    return False
+
+
 class _SpanBase(BaseModel):
     """Shared config for span classes that use ``model`` as a field name."""
 
@@ -304,7 +321,15 @@ class _SpanBase(BaseModel):
                     span.set_attributes(attributes)
                     return self
             span.set_status(StatusCode.ERROR, str(error))
-            span.record_exception(error)
+            if self._error_scope and _has_private_cause(error, self._error_scope):
+                stack = traceback.format_exception(
+                    type(error), error, error.__traceback__, chain=False
+                )
+                span.record_exception(
+                    error, attributes={"exception.stacktrace": "".join(stack)}
+                )
+            else:
+                span.record_exception(error)
         return self
 
     def set_attributes(self, attributes: dict[str, Any]) -> Self:

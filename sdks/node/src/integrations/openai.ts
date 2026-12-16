@@ -13,7 +13,7 @@ import {
   Turn,
 } from '../genai';
 import {getGenaiState} from '../genai/context';
-import {hideErrorMessage} from '../genai/spanBase';
+import {SpanBase} from '../genai/spanBase';
 import {
   DECISIONS_CREATE,
   decisionRequest,
@@ -767,28 +767,35 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
         ...asOtelAttributes(OPENAI_INTEGRATION),
         'weave.integration.operation': DECISIONS_CREATE,
       };
-      const turn =
-        parent ??
-        Turn.create({
-          agentName: 'openai SDK',
-          conversationId: conversation?.conversationId,
-          attributes: conversation?.attributes,
+      let turn: Turn | undefined;
+      let llm: ReturnType<Turn['startLLM']> | undefined;
+      try {
+        turn =
+          parent ??
+          Turn.create({
+            agentName: 'openai SDK',
+            conversationId: conversation?.conversationId,
+            attributes: conversation?.attributes,
+          });
+        if (!parent) turn.setAttributes(attributes);
+        llm = turn.startLLM({
+          model,
+          providerName: 'openai',
+          systemInstructions,
         });
-      if (!parent) turn.setAttributes(attributes);
-      const llm = turn.startLLM({
-        model,
-        providerName: 'openai',
-        systemInstructions,
-      });
-      llm.record({inputMessages});
-      llm.setAttributes(attributes);
-      if (questions)
-        llm.setAttributes({'openai.decisions.questions': questions});
+        llm.record({inputMessages});
+        llm.setAttributes(attributes);
+        if (questions)
+          llm.setAttributes({'openai.decisions.questions': questions});
+      } catch {
+        // A failed model span must not expose the provider error on the turn.
+        if (!turn) return original(...args);
+      }
       return traceDecision(
         () => original(...args),
         body => {
           const usage = body.usage;
-          llm.record({
+          llm?.record({
             outputType: 'json',
             outputMessages: capture ? decisionOutput(body.answers) : [],
             responseModel: body.model,
@@ -802,13 +809,13 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
             },
           });
-          llm.end();
+          llm?.end();
           if (!parent) turn.end();
         },
         reason => {
           const error = reason instanceof Error ? reason : new Error();
-          hideErrorMessage(error);
-          llm.end({error});
+          SpanBase.hideErrorMessage(turn, error);
+          llm?.end({error});
           if (!parent) turn.end({error});
         }
       );

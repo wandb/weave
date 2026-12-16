@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import openai
 import pytest
 from opentelemetry import trace as otel_trace
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -70,6 +70,9 @@ _RESPONSE = _CASE["response"]
 
 @pytest.fixture
 def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
+    monkeypatch.delenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False
+    )
     sink = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(sink))
@@ -84,10 +87,10 @@ def exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpanExporter]:
         provider.shutdown()
 
 
-def _client(handler: Any, retries: int = 0) -> openai.OpenAI:
+def _client(handler: Any) -> openai.OpenAI:
     return openai.OpenAI(
         api_key="test",
-        max_retries=retries,
+        max_retries=0,
         http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
     )
 
@@ -170,8 +173,15 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
             "call_id": "b",
             "output": [
                 {"type": "input_text", "text": "done"},
+                {"type": "input_json", "data": {"image_url": "secret"}},
                 {"type": "input_image", "image_url": "secret"},
             ],
+        },
+        {
+            "type": "function_call",
+            "call_id": "bad",
+            "name": "fn",
+            "arguments": {"image_url": "secret"},
         },
     ]
     questions = [
@@ -218,7 +228,7 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
     assert attrs["gen_ai.usage.cache_write.input_tokens"] == 4
     assert attrs["gen_ai.usage.reasoning.output_tokens"] == 2
     assert attrs["gen_ai.usage.total_tokens"] == 162
-    assert "secret" not in str(attrs)
+    assert all("secret" not in span.to_json() for span in exporter.get_finished_spans())
     assert attrs["gen_ai.request.model"] == "override"
     assert json.loads(attrs["openai.decisions.questions"]) == questions
     assert (
@@ -240,19 +250,25 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
     assert output["parts"][0]["response"] == "done"
 
 
-@pytest.mark.parametrize("mode", ["environment", "conversation"])
+@pytest.mark.parametrize("mode", ["environment", "conversation", "turn"])
 def test_decisions_metadata_only(
     exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    if mode == "environment":
+    if mode != "conversation":
         monkeypatch.setenv(
             "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "false"
         )
     with (
         _client(_ok) as client,
-        Conversation(agent_name="test", include_content=mode != "conversation"),
+        Conversation(
+            agent_name="test", include_content=mode != "conversation"
+        ) as conversation,
     ):
-        client.decisions.create(**_REQUEST)
+        if mode == "turn":
+            with conversation.start_turn():
+                client.decisions.create(**_REQUEST)
+        else:
+            client.decisions.create(**_REQUEST)
     attrs = _chat(exporter)
     assert attrs["weave.integration.operation"] == "openai.decisions.create"
     assert attrs["gen_ai.usage.input_tokens"] == 159
@@ -345,14 +361,24 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
     assert "secret" not in str(attrs)
 
 
-@pytest.mark.parametrize("outer", ["tool", "llm", "replacement"])
+@pytest.mark.parametrize(
+    "outer", ["tool", "llm", "replacement", "implicit", "explicit"]
+)
+@pytest.mark.parametrize("capture", ["true", "false"])
 def test_decisions_error(
-    exporter: InMemorySpanExporter, outer: str, caplog: pytest.LogCaptureFixture
+    exporter: InMemorySpanExporter,
+    outer: str,
+    caplog: pytest.LogCaptureFixture,
+    capture: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
+
     def fail(request: Any) -> Any:
         return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
 
-    expected = RuntimeError if outer == "replacement" else openai.BadRequestError
+    replaced = outer in {"replacement", "implicit", "explicit"}
+    expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
         with (
@@ -363,10 +389,14 @@ def test_decisions_error(
             if outer == "llm":
                 with turn.start_llm(model="external"):
                     client.decisions.create(**_REQUEST)
-            elif outer == "replacement":
+            elif replaced:
                 try:
                     client.decisions.create(**_REQUEST)
-                except openai.BadRequestError:
+                except openai.BadRequestError as exc:
+                    if outer == "explicit":
+                        raise RuntimeError("different") from exc
+                    if outer == "implicit":
+                        raise RuntimeError("different")  # noqa: B904
                     raise RuntimeError("different") from None
             else:
                 with (
@@ -379,10 +409,11 @@ def test_decisions_error(
         decide()
     assert "sensitive input" not in caplog.text
     spans = exporter.get_finished_spans()
-    assert len(spans) == {"tool": 4, "llm": 3, "replacement": 2}[outer]
+    assert len(spans) == (2 if replaced else 3 if outer == "llm" else 4)
     for span in spans:
         assert span.status.status_code.name == "ERROR"
-        if outer == "replacement" and span is spans[-1]:
+        assert "sensitive input" not in span.to_json()
+        if replaced and span is spans[-1]:
             assert span.status.description == "different"
         else:
             assert not span.status.description
@@ -391,30 +422,48 @@ def test_decisions_error(
 
 
 def test_decisions_raw(exporter: InMemorySpanExporter) -> None:
-    with _client(_ok) as client:
-        assert (
-            client.decisions.with_raw_response.create(**_REQUEST)
-            .parse()
-            .answers[2]
-            .choice
-            is False
-        )
+    reads = []
+
+    def chunks() -> Iterator[bytes]:
+        reads.append("sync")
+        yield json.dumps(_RESPONSE).encode()
+
+    async def async_chunks() -> AsyncIterator[bytes]:
+        reads.append("async")
+        yield json.dumps(_RESPONSE).encode()
+
+    def stream(request: Any) -> Any:
+        return httpx2.Response(200, content=chunks())
+
+    with _client(stream) as client:
+        raw = client.decisions.with_raw_response.create(**_REQUEST)
+        assert raw.parse().answers[2].choice is False
         with client.decisions.with_streaming_response.create(**_REQUEST) as response:
+            assert reads == ["sync"]
             assert json.loads(response.read()) == _RESPONSE
 
     async def run() -> None:
+        async def respond(request: Any) -> Any:
+            return httpx2.Response(200, content=async_chunks())
+
         async with openai.AsyncOpenAI(
             api_key="test",
-            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(_ok)),
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
         ) as client:
             raw = await client.decisions.with_raw_response.create(**_REQUEST)
             assert raw.parse().answers[2].choice is False
             async with client.decisions.with_streaming_response.create(
                 **_REQUEST
             ) as streamed:
+                assert reads == ["sync", "sync", "async"]
                 assert json.loads(await streamed.read()) == _RESPONSE
 
     asyncio.run(run())
+    assert reads == ["sync", "sync", "async", "async"]
+    assert all(
+        "gen_ai.output.messages" not in span.attributes
+        for span in exporter.get_finished_spans()
+    )
 
 
 def test_decisions_async_retry_and_cancellation(exporter: InMemorySpanExporter) -> None:
@@ -487,3 +536,78 @@ def test_decisions_ambient_parent_and_redaction(
     assert json.loads(_chat(exporter)["openai.decisions.questions"]) == [
         {"type": "predicate", "instructions": "redacted"}
     ]
+
+
+def test_decisions_invalid_answer_omits_array(exporter: InMemorySpanExporter) -> None:
+    answers = [
+        *_RESPONSE["answers"],
+        {"type": "choice", "choice": {"image_url": "secret"}},
+    ]
+    with _client(
+        lambda _: httpx2.Response(200, json={**_RESPONSE, "answers": answers})
+    ) as client:
+        assert len(client.decisions.create(**_REQUEST).answers) == 4
+    assert "gen_ai.output.messages" not in _chat(exporter)
+
+
+@pytest.mark.parametrize("status", [200, 400])
+def test_decisions_redaction_failure(
+    exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    def unavailable() -> None:
+        raise ImportError("redaction unavailable")
+
+    monkeypatch.setattr("weave.utils.pii_redaction._get_engines", unavailable)
+    body = _RESPONSE if status == 200 else {"error": {"message": "sensitive input"}}
+    parent = otel_trace.get_current_span()
+    with (
+        override_settings(redact_pii=True),
+        _client(lambda _: httpx2.Response(status, json=body)) as client,
+    ):
+        if status == 200:
+            assert client.decisions.create(**_REQUEST).answers[2].choice is False
+        else:
+            with pytest.raises(openai.BadRequestError, match="sensitive input"):
+                client.decisions.create(**_REQUEST)
+    assert otel_trace.get_current_span() is parent
+    assert len(exporter.get_finished_spans()) == 2
+    assert set(_chat(exporter)).isdisjoint(
+        {
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "openai.decisions.questions",
+        }
+    )
+
+
+def test_decisions_span_limit_after_redaction(
+    exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = TracerProvider(span_limits=SpanLimits(max_span_attribute_length=128))
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", provider)
+    monkeypatch.setattr(
+        "weave.utils.pii_redaction.redact_pii",
+        lambda data: {**data, "parts": [{"type": "text", "content": "x" * 129}]},
+    )
+    monkeypatch.setattr(
+        "weave.integrations.openai.decisions.redact_pii_string", lambda s: s
+    )
+    try:
+        with override_settings(redact_pii=True), _client(_ok) as client:
+            client.decisions.create(**_REQUEST)
+    finally:
+        provider.shutdown()
+    assert set(_chat(exporter)).isdisjoint(
+        {
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "openai.decisions.questions",
+        }
+    )
+
+
+def test_decisions_disabled(exporter: InMemorySpanExporter) -> None:
+    with override_settings(disabled=True), _client(_ok) as client:
+        assert client.decisions.create(**_REQUEST).answers[2].choice is False
+    assert not exporter.get_finished_spans()

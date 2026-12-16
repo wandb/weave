@@ -13,13 +13,14 @@ function attributeLimit(): number {
 
 // A getter or toJSON may change what the client sends. Never run it for tracing.
 function field(obj: Item, key: string): any {
-  return Object.getOwnPropertyDescriptor(obj, key)?.value;
+  const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+  return descriptor?.enumerable ? descriptor.value : undefined;
 }
 
 function plain(value: unknown): boolean {
   if (value === null || typeof value !== 'object') {
     return (
-      value === null || ['number', 'boolean', 'string'].includes(typeof value)
+      value == null || ['number', 'boolean', 'string'].includes(typeof value)
     );
   }
   const proto = Object.getPrototypeOf(value);
@@ -28,8 +29,11 @@ function plain(value: unknown): boolean {
   return (
     !('toJSON' in value) &&
     !Object.getOwnPropertyDescriptor(value, Symbol.iterator) &&
-    Object.values(Object.getOwnPropertyDescriptors(value)).every(
-      descriptor => 'value' in descriptor && plain(descriptor.value)
+    Object.entries(Object.getOwnPropertyDescriptors(value)).every(
+      ([key, descriptor]) =>
+        (descriptor.enumerable || (Array.isArray(value) && key === 'length')) &&
+        'value' in descriptor &&
+        plain(descriptor.value)
     )
   );
 }
@@ -71,7 +75,8 @@ function questionsJson(value: unknown, limit: number): string | undefined {
               Object.keys(option).every(
                 k => k === name || k === 'description'
               ) &&
-              ['string', 'boolean'].includes(typeof option[name]) &&
+              (typeof option[name] === 'string' ||
+                (name === 'value' && typeof option[name] === 'boolean')) &&
               (option.description === undefined ||
                 typeof option.description === 'string')
           )
@@ -90,14 +95,19 @@ function questionsJson(value: unknown, limit: number): string | undefined {
   return serverLength <= 262144 ? encoded : undefined;
 }
 
-function texts(value: string | Item[]): string[] {
+function texts(value: string | Item[], role: string): string[] {
   if (typeof value === 'string') return [value];
   return value.flatMap(part => {
-    if (part.type === 'input_text' || part.type === 'output_text')
-      return [part.text];
-    if (part.type === 'refusal') return [part.refusal];
-    if (part.type === 'input_json') return [JSON.stringify(part.data)];
-    return [];
+    if (role === 'user' && part.type === 'input_json') {
+      return [JSON.stringify(part.data)];
+    }
+    if (role === 'assistant' && part.type === 'refusal') {
+      return typeof part.refusal === 'string' ? [part.refusal] : [];
+    }
+    const type = role === 'assistant' ? 'output_text' : 'input_text';
+    return part.type === type && typeof part.text === 'string'
+      ? [part.text]
+      : [];
   });
 }
 
@@ -114,6 +124,12 @@ function history(
     const {type, role, call_id: id, name} = item;
     if (type === 'function_call' || type === 'custom_tool_call') {
       const args = type === 'function_call' ? item.arguments : item.input;
+      if (
+        typeof args !== 'string' ||
+        typeof id !== 'string' ||
+        typeof name !== 'string'
+      )
+        continue;
       messages.push({
         role: 'assistant',
         parts: [
@@ -124,8 +140,8 @@ function history(
       type === 'function_call_output' ||
       type === 'custom_tool_call_output'
     ) {
-      const output = texts(item.output);
-      if (output.length)
+      const output = texts(item.output, 'tool');
+      if (typeof id === 'string' && output.length)
         messages.push({
           role: 'tool',
           parts: [
@@ -133,7 +149,7 @@ function history(
           ],
         });
     } else if (type === undefined || type === 'message') {
-      const content = texts(item.content);
+      const content = texts(item.content, role);
       if (role === 'system' || role === 'developer') {
         instructions.push(...content);
       } else if ((role === 'user' || role === 'assistant') && content.length) {
@@ -196,6 +212,12 @@ export function decisionOutput(answers: Item[]): Message[] {
       answer =>
         !answer ||
         !['predicate', 'choice', 'score', 'refusal'].includes(answer.type) ||
+        (answer.name != null && typeof answer.name !== 'string') ||
+        (answer.choice !== undefined &&
+          !['string', 'boolean'].includes(typeof answer.choice)) ||
+        ['probability', 'confidence', 'score'].some(
+          key => answer[key] !== undefined && typeof answer[key] !== 'number'
+        ) ||
         (answer.probabilities !== undefined &&
           !Array.isArray(answer.probabilities)) ||
         Object.keys(answer).some(
@@ -213,6 +235,9 @@ export function decisionOutput(answers: Item[]): Message[] {
         answer.probabilities?.some(
           (p: Item) =>
             !p ||
+            (p.label !== undefined && typeof p.label !== 'string') ||
+            !['string', 'boolean', 'number'].includes(typeof p.value) ||
+            typeof p.probability !== 'number' ||
             Object.keys(p).some(
               k => !['value', 'label', 'probability'].includes(k)
             )
@@ -232,8 +257,8 @@ export function decisionOutput(answers: Item[]): Message[] {
     : [];
 }
 
-// Observe the HTTP response before the caller can consume it. Awaiting the
-// APIPromise itself here would take the body away from asResponse().
+// OpenAI caches the parsed result. Observe that same result on the first
+// read, without consuming the body when the caller only asks for headers.
 export function traceDecision(
   invoke: () => any,
   finish: (body: Item) => void,
@@ -250,20 +275,8 @@ export function traceDecision(
     finish({});
     return promise;
   }
-  const written = promise
-    .asResponse()
-    .then(async (response: Response) => {
-      let body;
-      try {
-        body = await response.clone().json();
-      } catch {
-        // The original response is still available to the client.
-      }
-      finish(body ?? {});
-    }, fail)
-    .catch(() => {
-      // An exporter failure must not replace the SDK result or its error.
-    });
+  const then = promise.then.bind(promise);
+  let observing = false;
   for (const method of [
     'then',
     'catch',
@@ -272,8 +285,20 @@ export function traceDecision(
     'asResponse',
   ]) {
     const original = promise[method].bind(promise);
-    promise[method] = (...args: unknown[]) =>
-      written.then(() => original(...args));
+    promise[method] = (...args: unknown[]) => {
+      if (!observing) {
+        observing = true;
+        const raw = method === 'asResponse' ? original(...args) : undefined;
+        const observed = raw
+          ? raw.then(() => finish({}), fail)
+          : then((body: Item) => finish(body ?? {}), fail);
+        observed.catch(() => {
+          // An exporter failure must not replace the SDK result or error.
+        });
+        if (raw) return raw;
+      }
+      return original(...args);
+    };
   }
   return promise;
 }

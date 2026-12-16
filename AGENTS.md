@@ -254,6 +254,10 @@ the SDK's HTTP transport. They do not use the trace server. PR CI runs
 `tests-3.13(shard='typesafe')` once, without `-m trace_server`. Node tests are
 `sdks/node/src/__tests__/integrations/typesafe.test.ts`.
 
+OpenAI Decisions uses conversation spans in both SDKs. Its Python tests run
+in the `openai-decisions` job. Node tests import `openai7` to exercise Decisions
+alongside the locked OpenAI 6 client used by other integrations.
+
 Every other shard, `flow` included, is run by CI with `-m "trace_server"`, and
 that filter comes from the workflow and `.github/scripts/run_nox_shards.py`
 rather than from `noxfile.py`. A test that uses no server fixture therefore

@@ -10,12 +10,8 @@ import {globalSingleton} from '../utils/globalSingleton';
 
 const privateErrors = globalSingleton(
   '_weave_private_errors',
-  () => new WeakSet<Error>()
+  () => new WeakMap<Error, string>()
 );
-
-export function hideErrorMessage(error: Error): void {
-  privateErrors.add(error);
-}
 
 /**
  * Init fields shared by every emitter's `create()` factory.
@@ -76,6 +72,11 @@ export abstract class SpanBase {
   protected _ended = false;
 
   protected constructor(protected readonly span: Span) {}
+
+  /** @internal Keep sensitive error text out of this turn and its children. */
+  static hideErrorMessage(span: SpanBase, error: Error): void {
+    privateErrors.set(error, span.span.spanContext().traceId);
+  }
 
   /**
    * Set multiple attributes on the span at once. Warns and no-ops after
@@ -139,7 +140,7 @@ export abstract class SpanBase {
       ATTR_ERROR_TYPE,
       error.name || error.constructor?.name || 'Error'
     );
-    if (privateErrors.has(error)) {
+    if (privateErrors.get(error) === this.span.spanContext().traceId) {
       const status = Object.getOwnPropertyDescriptor(error, 'status')?.value;
       if (typeof status === 'number')
         this.span.setAttribute('http.response.status_code', status);

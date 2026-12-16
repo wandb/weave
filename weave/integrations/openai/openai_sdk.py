@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import importlib
 import inspect
 import logging
@@ -846,59 +845,67 @@ def _trace_decisions(kwargs: dict[str, Any]) -> Iterator[Callable[[Any], None] |
     if should_disable_weave():
         yield None
         return
-    with ExitStack() as spans:
-        try:
-            capture = decisions.capture_content()
-            model, messages, instructions, attrs = decisions.request(kwargs, capture)
-            turn = _started_turn()
-            parent = None if turn else _ambient_parent()
-            provenance = {
-                **OPENAI_INTEGRATION.as_otel_attributes(),
-                "weave.integration.operation": decisions.OPERATION,
-            }
-            if turn is None and parent is None:
-                turn = spans.enter_context(Turn(agent_name="openai SDK"))
-                turn.set_attributes(provenance)
-            if turn is not None:
-                llm = turn.start_llm(model=model, provider_name="openai")
-            else:
-                llm = LLM(model=model, provider_name="openai")
-                llm._parent_otel_context = parent
-            spans.enter_context(llm)
-            llm.input_messages = messages
-            llm.system_instructions = instructions
-            llm.set_attributes({**provenance, **attrs})
-        except Exception:
-            yield None
-            return
+    spans = ExitStack()
+    try:
+        capture = decisions.capture_content()
+        body = decisions.request_body(kwargs)
+        model = body.get("model")
+        turn = _started_turn()
+        parent = None if turn else _ambient_parent()
+        provenance = {
+            **OPENAI_INTEGRATION.as_otel_attributes(),
+            "weave.integration.operation": decisions.OPERATION,
+        }
+        if turn is None and parent is None:
+            turn = spans.enter_context(Turn(agent_name="openai SDK"))
+            turn.set_attributes(provenance)
+        llm = LLM(model=model if type(model) is str else "", provider_name="openai")
+        if turn is not None:
+            turn._thread_otel_context(llm)
+        else:
+            llm._parent_otel_context = parent
+        spans.enter_context(llm)
+        llm.set_attributes(provenance)
+        limits = getattr(llm._otel_span, "_limits", None)
+        limit = getattr(limits, "max_span_attribute_length", None)
+        if capture:
+            llm.set_attributes(decisions.input_attributes(body, limit))
+    except Exception:
+        llm = None
 
-        def finish(response: Any) -> None:
-            # Never parse raw or streaming responses on behalf of the caller.
-            with suppress(Exception):
-                if "answers" in vars(response):
-                    usage = response.usage.model_dump()
-                    _normalize_openai_cache_tokens(usage)
-                    usage["reasoning_tokens"] = (
-                        usage.get("output_tokens_details") or {}
-                    ).get("reasoning_tokens", 0)
-                    llm.record(
-                        output_messages=decisions.output(response) if capture else [],
-                        output_type="json",
-                        response_model=response.model,
-                        usage=Usage(**usage),
-                    )
+    def finish(response: Any) -> None:
+        # Never parse raw or streaming responses on behalf of the caller.
+        with suppress(Exception):
+            if llm is not None and "answers" in vars(response):
+                usage = response.usage.model_dump()
+                _normalize_openai_cache_tokens(usage)
+                usage["reasoning_tokens"] = (
+                    usage.get("output_tokens_details") or {}
+                ).get("reasoning_tokens", 0)
+                llm.record(
+                    output_type="json",
+                    response_model=response.model,
+                    usage=Usage(**usage),
+                )
+                if capture:
+                    llm.set_attributes(decisions.output(response, limit))
 
-        try:
-            yield finish
-        except BaseException as error:
-            _hide_error_message(error)
-            raise
+    try:
+        yield finish
+    except BaseException as error:
+        _hide_error_message(error)
+        with suppress(Exception):
+            spans.__exit__(type(error), error, error.__traceback__)
+        raise
+    else:
+        with suppress(Exception):
+            spans.close()
 
 
 def _wrap_decisions(original: Callable[..., Any]) -> Callable[..., Any]:
     if inspect.iscoroutinefunction(original):
 
-        @functools.wraps(original)
+        @wraps(original)
         async def async_create(*args: Any, **kwargs: Any) -> Any:
             with _trace_decisions(kwargs) as finish:
                 result = await original(*args, **kwargs)
@@ -908,7 +915,7 @@ def _wrap_decisions(original: Callable[..., Any]) -> Callable[..., Any]:
 
         return async_create
 
-    @functools.wraps(original)
+    @wraps(original)
     def create(*args: Any, **kwargs: Any) -> Any:
         with _trace_decisions(kwargs) as finish:
             result = original(*args, **kwargs)

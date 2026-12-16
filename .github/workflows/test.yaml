@@ -69,7 +69,9 @@ jobs:
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           python-version: "3.12"
-      - run: uv run --locked --group test --with openai==3.71.0 python -m pytest tests/integrations/openai/test_decisions.py
+      - run: |
+          uv run --locked --group test --with openai==3.71.0 python -c 'import httpx2, openai.resources.decisions'
+          uv run --locked --group test --with openai==3.71.0 python -m pytest tests/integrations/openai/test_decisions.py
 
   trace_no_server:
     name: Trace non-trace server tests

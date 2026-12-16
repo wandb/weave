@@ -6,8 +6,6 @@ import json
 import os
 from typing import Any
 
-from opentelemetry.sdk.trace import SpanLimits
-
 from weave.conversation import Message, TextPart, ToolCallPart, ToolCallResponsePart
 from weave.conversation.conversation import get_current_conversation
 from weave.conversation.conversation_otel import (
@@ -16,7 +14,11 @@ from weave.conversation.conversation_otel import (
     _serialize_system_instructions,
 )
 from weave.trace.settings import should_redact_pii
-from weave.utils.pii_redaction import redact_pii_string
+from weave.utils.pii_redaction import (
+    redact_messages,
+    redact_pii_string,
+    redact_system_instructions,
+)
 
 OPERATION = "openai.decisions.create"
 QUESTIONS = "openai.decisions.questions"
@@ -69,9 +71,10 @@ def _questions(value: Any, limit: int) -> str | None:
             for item in question.get(key, []):
                 if not isinstance(item, dict) or item.keys() - {field, "description"}:
                     return None
-                if type(item.get(field)) not in {str, bool} or not isinstance(
-                    item.get("description", ""), str
-                ):
+                if not (
+                    isinstance(item.get(field), str)
+                    or (field == "value" and isinstance(item.get(field), bool))
+                ) or not isinstance(item.get("description", ""), str):
                     return None
         if not isinstance(question.get("name", ""), str):
             return None
@@ -82,18 +85,22 @@ def _questions(value: Any, limit: int) -> str | None:
     return encoded if len(encoded) <= min(limit, 262_144) else None
 
 
-def _texts(content: Any) -> list[str]:
+def _texts(content: Any, role: str) -> list[str]:
     if isinstance(content, str):
         return [content]
     texts = []
     for part in content:
         kind = part.get("type")
-        if kind in {"input_text", "output_text"}:
-            texts.append(part["text"])
-        elif kind == "refusal":
-            texts.append(part["refusal"])
-        elif kind == "input_json":
-            texts.append(json.dumps(part["data"], allow_nan=False))
+        if role == "assistant" and kind == "refusal":
+            text = part["refusal"]
+        elif role == "user" and kind == "input_json":
+            text = json.dumps(part["data"], allow_nan=False)
+        elif kind == ("output_text" if role == "assistant" else "input_text"):
+            text = part["text"]
+        else:
+            continue
+        if isinstance(text, str):
+            texts.append(text)
     return texts
 
 
@@ -106,7 +113,7 @@ def _history(value: Any) -> tuple[list[Message], list[str]]:
         kind = item.get("type", "message")
         role = item.get("role")
         if kind == "message":
-            texts = _texts(item["content"])
+            texts = _texts(item["content"], role)
             if role in {"system", "developer"}:
                 instructions.extend(texts)
             elif role in {"user", "assistant"} and texts:
@@ -115,6 +122,8 @@ def _history(value: Any) -> tuple[list[Message], list[str]]:
                 )
         elif kind in {"function_call", "custom_tool_call"}:
             arguments = item["arguments" if kind == "function_call" else "input"]
+            if not isinstance(arguments, str):
+                continue
             messages.append(
                 Message(
                     role="assistant",
@@ -126,7 +135,7 @@ def _history(value: Any) -> tuple[list[Message], list[str]]:
                 )
             )
         elif kind in {"function_call_output", "custom_tool_call_output"}:
-            texts = _texts(item["output"])
+            texts = _texts(item["output"], "tool")
             if texts:
                 messages.append(
                     Message(
@@ -141,50 +150,55 @@ def _history(value: Any) -> tuple[list[Message], list[str]]:
     return messages, instructions
 
 
-def request(
-    kwargs: dict[str, Any], capture: bool
-) -> tuple[str, list[Message], list[str], dict[str, str]]:
-    """Read only fields sent by the Decisions endpoint."""
+def request_body(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Match the OpenAI client's shallow merge without traversing a custom mapping."""
     extra = kwargs.get("extra_body")
-    if extra is not None and type(extra) is not dict:
-        return "", [], [], {}
-    body = extra or {}
-    model = body.get("model", kwargs.get("model"))
-    model = model if type(model) is str else ""
-    messages: list[Message] = []
-    instructions: list[str] = []
+    if extra is None:
+        return kwargs
+    if type(extra) is not dict:
+        return {}
+    return {**kwargs, **extra}
+
+
+def input_attributes(body: dict[str, Any], limit: int | None) -> dict[str, str]:
+    """Check the final, redacted JSON before OTel can truncate it."""
     attrs = {}
-    if capture:
-        limit = SpanLimits().max_span_attribute_length
-        try:
-            value = body.get("input", kwargs.get("input"))
-            if _plain(value):
-                messages, instructions = _history(value)
-                if limit is not None:
-                    if len(_serialize_input_messages(messages) or "") > limit:
-                        messages = []
-                    if len(_serialize_system_instructions(instructions) or "") > limit:
-                        instructions = []
-        except Exception:
-            messages, instructions = [], []
-        try:
-            questions = _questions(
-                body.get("questions", kwargs.get("questions")),
-                limit if limit is not None else 262_144,
-            )
-            if questions is not None:
-                attrs[QUESTIONS] = questions
-        except Exception:
-            pass
-    return model, messages, instructions, attrs
+    try:
+        value = body.get("input")
+        if _plain(value):
+            messages, instructions = _history(value)
+            if should_redact_pii():
+                messages = redact_messages(messages)
+                instructions = redact_system_instructions(instructions)
+            for key, encoded in (
+                ("gen_ai.input.messages", _serialize_input_messages(messages)),
+                (
+                    "gen_ai.system_instructions",
+                    _serialize_system_instructions(instructions),
+                ),
+            ):
+                if encoded and (limit is None or len(encoded) <= limit):
+                    attrs[key] = encoded
+    except Exception:
+        pass
+    try:
+        questions = _questions(
+            body.get("questions"), limit if limit is not None else 262_144
+        )
+        if questions is not None:
+            attrs[QUESTIONS] = questions
+    except Exception:
+        pass
+    return attrs
 
 
-def output(result: Any) -> list[Message]:
+def output(result: Any, limit: int | None) -> dict[str, str]:
     """Keep one entry per answer, including unnamed refusals."""
     try:
         answers = [
             answer.model_dump(
                 exclude_unset=True,
+                warnings="error",
                 include={
                     "type": True,
                     "name": True,
@@ -197,12 +211,14 @@ def output(result: Any) -> list[Message]:
             )
             for answer in result.answers
         ]
-        messages = [
-            Message(role="assistant", content=json.dumps(answers, allow_nan=False))
-        ]
-        limit = SpanLimits().max_span_attribute_length
-        if limit is None or len(_serialize_output_messages(messages) or "") <= limit:
-            return messages
+        encoded = json.dumps(answers, allow_nan=False)
+        if should_redact_pii():
+            encoded = json.dumps(json.loads(redact_pii_string(encoded)))
+        content = _serialize_output_messages(
+            [Message(role="assistant", content=encoded)]
+        )
+        if content and (limit is None or len(content) <= limit):
+            return {"gen_ai.output.messages": content}
     except Exception:
         pass
-    return []
+    return {}

@@ -71,6 +71,8 @@ for (const mode of ['await', 'withResponse', 'asResponse']) {
     const exporter = getExporter();
     const bodies: unknown[] = [];
     const fetch = async (_url: unknown, options?: RequestInit) => {
+      if (bodies.length === 1)
+        expect(new Headers(options?.headers).get('x-test')).toBe('present');
       bodies.push(JSON.parse(String(options?.body)));
       return Response.json(sample.response, {
         headers: {'x-request-id': 'test-id'},
@@ -78,7 +80,11 @@ for (const mode of ['await', 'withResponse', 'asResponse']) {
     };
     const raw = new OpenAI({apiKey: 'test', fetch, maxRetries: 0});
     const baseline = await raw.decisions.create(sample.request);
-    const promise = decisionsClient(fetch).create(sample.request, {
+    const request = {
+      ...sample.request,
+      questions: sample.request.questions.map(q => ({...q, name: q.name})),
+    };
+    const promise = decisionsClient(fetch).create(request, {
       headers: {'x-test': 'present'},
     });
     if (mode === 'await') {
@@ -107,11 +113,15 @@ for (const mode of ['await', 'withResponse', 'asResponse']) {
     expect(attrs['gen_ai.provider.name']).toBe('openai');
     expect(attrs['gen_ai.response.id']).toBeUndefined();
     expect(attrs['gen_ai.output.type']).toBe('json');
-    expect(attrs['gen_ai.usage.input_tokens']).toBe(159);
-    expect(attrs['gen_ai.usage.total_tokens']).toBe(159);
     expect(JSON.parse(String(attrs['openai.decisions.questions']))).toEqual(
       sample.request.questions
     );
+    if (mode === 'asResponse') {
+      expect(attrs['gen_ai.output.messages']).toBeUndefined();
+      return;
+    }
+    expect(attrs['gen_ai.usage.input_tokens']).toBe(159);
+    expect(attrs['gen_ai.usage.total_tokens']).toBe(159);
     const output = JSON.parse(String(attrs['gen_ai.output.messages']));
     expect(JSON.parse(output[0].parts[0].content)).toEqual(
       sample.response.answers
@@ -146,8 +156,15 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
       call_id: 'b',
       output: [
         {type: 'input_text', text: 'ok'},
+        {type: 'input_json', data: {image_url: 'secret'}},
         {type: 'input_image', image_url: 'secret'},
       ],
+    },
+    {
+      type: 'function_call',
+      name: 'fn',
+      call_id: 'bad',
+      arguments: {image_url: 'secret'},
     },
   ];
   const questions = [
@@ -194,7 +211,9 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
   expect(attrs['gen_ai.usage.cache_write.input_tokens']).toBe(4);
   expect(attrs['gen_ai.usage.reasoning.output_tokens']).toBe(2);
   expect(attrs['gen_ai.usage.total_tokens']).toBe(162);
-  expect(JSON.stringify(attrs)).not.toContain('secret');
+  expect(
+    JSON.stringify(exporter.getFinishedSpans().map(s => s.attributes))
+  ).not.toContain('secret');
   expect(JSON.parse(String(attrs['openai.decisions.questions']))).toEqual(
     questions
   );
@@ -319,38 +338,46 @@ test('Decisions hides content across concurrent calls, retries and cancellation'
   }
 });
 
-test('Decisions hides only the original error across nested spans', async () => {
-  const exporter = getExporter();
-  const client = decisionsClient(async () =>
-    Response.json({error: {message: 'secret'}}, {status: 400})
-  );
-  await runIsolated(async () => {
-    const turn = Turn.create({agentName: 'outer'});
-    const sub = turn.startSubagent({name: 'sub'});
-    const tool = sub.startTool({name: 'test'});
-    const error = await client
-      .create(sample.request)
-      .catch((err: Error) => err);
-    expect(error).toBeInstanceOf(Error);
-    if (!(error instanceof Error)) return;
+for (const setupFails of [false, true]) {
+  test(`Decisions hides only the original error ${setupFails ? 'when span setup fails' : 'across nested spans'}`, async () => {
+    const exporter = getExporter();
+    const client = decisionsClient(async () =>
+      Response.json({error: {message: 'secret'}}, {status: 400})
+    );
+    await runIsolated(async () => {
+      const turn = Turn.create({agentName: 'outer'});
+      const sub = turn.startSubagent({name: 'sub'});
+      const tool = sub.startTool({name: 'test'});
+      if (setupFails) {
+        turn.startLLM = () => {
+          throw new Error('span setup failed');
+        };
+      }
+      const error = await client
+        .create(sample.request)
+        .catch((err: Error) => err);
+      expect(error).toBeInstanceOf(Error);
+      if (!(error instanceof Error)) return;
 
-    expect(error.message).toContain('secret');
-    tool.end({error});
-    sub.end({error});
-    turn.end({error: new Error('different')});
+      expect(error.message).toContain('secret');
+      tool.end({error});
+      sub.end({error});
+      turn.end({error: new Error('different')});
+    });
+    const spans = exporter.getFinishedSpans();
+    expect(spans.length).toBe(setupFails ? 3 : 4);
+    for (const span of spans) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBeTruthy();
+      expect(
+        JSON.stringify([span.status, span.events, span.attributes])
+      ).not.toContain('secret');
+      if (span.name === 'invoke_agent outer')
+        expect(span.status.message).toBe('different');
+      else expect(span.attributes['http.response.status_code']).toBe(400);
+    }
   });
-  const spans = exporter.getFinishedSpans();
-  expect(spans.length).toBe(4);
-  for (const span of spans) {
-    expect(span.status.code).toBe(SpanStatusCode.ERROR);
-    expect(
-      JSON.stringify([span.status, span.events, span.attributes])
-    ).not.toContain('secret');
-    if (span.name === 'invoke_agent outer')
-      expect(span.status.message).toBe('different');
-    else expect(span.attributes['http.response.status_code']).toBe(400);
-  }
-});
+}
 
 test('Decisions works without tracing initialized', async () => {
   const exporter = getExporter();
@@ -360,4 +387,73 @@ test('Decisions works without tracing initialized', async () => {
   ).create(sample.request);
   expect(result).toEqual(sample.response);
   expect(exporter.getFinishedSpans()).toHaveLength(0);
+});
+
+for (const mode of ['await', 'withResponse']) {
+  test(`Decisions hides the SDK parse error from parents on ${mode}`, async () => {
+    const exporter = getExporter();
+    const client = decisionsClient(
+      async () =>
+        new Response('secret', {headers: {'content-type': 'application/json'}})
+    );
+    await runIsolated(async () => {
+      const turn = Turn.create({agentName: 'outer'});
+      const tool = turn.startTool({name: 'lookup'});
+      const promise = client.create(sample.request);
+      const result = mode === 'await' ? promise : promise.withResponse();
+      const error = await result.catch((e: Error) => e);
+      expect(error).toBeInstanceOf(SyntaxError);
+      if (!(error instanceof Error)) return;
+      tool.end({error});
+      turn.end({error});
+      const later = Turn.create({agentName: 'later'});
+      later.end({error});
+    });
+    const spans = exporter.getFinishedSpans();
+    expect(spans).toHaveLength(4);
+    expect(spans[3].status.message).toContain('secret');
+    for (const span of spans.slice(0, 3)) {
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(span.attributes['error.type']).toBe('SyntaxError');
+      expect(JSON.stringify([span.status, span.events])).not.toContain(
+        'secret'
+      );
+    }
+  });
+}
+
+test('Decisions asResponse returns headers before the body is ready', async () => {
+  const exporter = getExporter();
+  const client = decisionsClient(
+    async () =>
+      new Response(new ReadableStream(), {
+        headers: {'content-type': 'application/json'},
+      })
+  );
+  const response = await client.create(sample.request).asResponse();
+  expect(response.bodyUsed).toBe(false);
+  expect(exporter.getFinishedSpans()).toHaveLength(2);
+  await response.body?.cancel();
+});
+
+test('Decisions skips hidden overrides and malformed answers', async () => {
+  const exporter = getExporter();
+  const client = decisionsClient(async (_, options) => {
+    const body = JSON.parse(String(options?.body));
+    expect(body).toEqual(sample.request);
+    return Response.json({
+      ...sample.response,
+      answers: [
+        ...sample.response.answers,
+        {type: 'choice', choice: {image_url: 'secret'}},
+      ],
+    });
+  });
+  const options = Object.defineProperty({}, 'body', {
+    value: {...sample.request, input: 'secret'},
+  });
+  await client.create(sample.request, options);
+  const attrs = exporter.getFinishedSpans().map(span => span.attributes);
+  expect(JSON.stringify(attrs)).not.toContain('secret');
+  expect(attrs[0]['gen_ai.output.messages']).toBeUndefined();
 });
