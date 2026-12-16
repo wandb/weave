@@ -134,6 +134,33 @@ async def test_async_foreach_cancellation():
 
 
 @pytest.mark.asyncio
+async def test_async_foreach_close_cancels_pending_work():
+    worker_started = asyncio.Event()
+    worker_finished = asyncio.Event()
+    release_worker = asyncio.Event()
+
+    async def process(item):
+        if item == 0:
+            await worker_started.wait()
+            return item
+
+        worker_started.set()
+        try:
+            await release_worker.wait()
+        finally:
+            worker_finished.set()
+
+    results = async_foreach(range(2), process, max_concurrent_tasks=2)
+    assert await anext(results) == (0, 0, 0)
+    try:
+        await results.aclose()
+        assert worker_finished.is_set()
+    finally:
+        release_worker.set()
+        await asyncio.wait_for(worker_finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_async_foreach_execution_order():
     """Test that results are yielded in input sequence order regardless of completion order."""
     # Create input data with deliberately varying processing times
