@@ -16,7 +16,7 @@ class EmbeddingSimilarityScorer(LLMScorer):
 
     This scorer leverages the LLM's embedding capabilities (via litellm.aembedding) to generate vector
     representations for both the provided output and target. It then calculates the cosine similarity between
-    these two vectors.
+    these two vectors. Scoring raises `ValueError` if either embedding has zero norm.
 
     Attributes:
         model_id (str): The embedding model identifier. Defaults to `OPENAI_DEFAULT_EMBEDDING_MODEL`.
@@ -61,7 +61,10 @@ class EmbeddingSimilarityScorer(LLMScorer):
         """
         arr1 = np.array(vec1)
         arr2 = np.array(vec2)
-        cosine_sim = np.dot(arr1, arr2) / (np.linalg.norm(arr1) * np.linalg.norm(arr2))
+        norm_product = np.linalg.norm(arr1) * np.linalg.norm(arr2)
+        if norm_product == 0:
+            raise ValueError("Cosine similarity requires nonzero embeddings")
+        cosine_sim = np.dot(arr1, arr2) / norm_product
         cosine_sim = float(cosine_sim)
         return {
             "similarity_score": cosine_sim,

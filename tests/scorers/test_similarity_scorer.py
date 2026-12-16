@@ -1,4 +1,6 @@
+import json
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,3 +114,29 @@ async def test_similarity_scorer_eval2(similarity_scorer):
     assert result["EmbeddingSimilarityScorer"]["similarity_score"]["mean"] > 0.0
     assert result["EmbeddingSimilarityScorer"]["is_similar"]["true_count"] == 2
     assert result["EmbeddingSimilarityScorer"]["is_similar"]["true_fraction"] == 1.0
+
+
+@pytest.mark.parametrize("zero_embedding", [0, 1, None])
+@pytest.mark.asyncio
+async def test_similarity_scorer_requires_nonzero_embeddings(
+    monkeypatch, zero_embedding
+):
+    vectors = [[1.0, 0.0], [1.0, 0.0]]
+    if zero_embedding is not None:
+        vectors[zero_embedding] = [0.0, 0.0]
+
+    async def aembedding(self, model_id, inputs):
+        return SimpleNamespace(data=[{"embedding": vector} for vector in vectors])
+
+    monkeypatch.setattr(EmbeddingSimilarityScorer, "_aembedding", aembedding)
+    scorer = EmbeddingSimilarityScorer()
+
+    if zero_embedding is None:
+        result = await scorer.score(output="output", target="target")
+        assert json.loads(json.dumps(result, allow_nan=False)) == {
+            "similarity_score": 1.0,
+            "is_similar": True,
+        }
+    else:
+        with pytest.raises(ValueError, match="nonzero embeddings"):
+            await scorer.score(output="output", target="target")
