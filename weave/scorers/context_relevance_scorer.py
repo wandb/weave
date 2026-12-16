@@ -35,7 +35,7 @@ class WeaveContextRelevanceScorerV1(HuggingFaceScorer):
         WeaveScorerResult: An object containing:
             - passed (bool): Whether the output was flagged as relevant (score >= threshold)
             - metadata (dict): Contains:
-                - score (float): Overall relevance score between 0 and 1
+                - score (float): Fraction of evaluated context tokens classified as relevant
                 - all_spans (list[dict], optional): If `return_all_spans` is True, includes list of all relevant
                   text spans with their scores, where each dict has:
                     - text (str): The relevant text span
@@ -147,7 +147,7 @@ class WeaveContextRelevanceScorerV1(HuggingFaceScorer):
             span_prob = positive_probs[start:end].mean()
             spans_with_probs.append({"text": span_text, "score": float(span_prob)})
 
-        return spans_with_probs, int(label_mask.sum()), len(label_mask)
+        return spans_with_probs, int(label_mask.sum()), int(combined_mask.sum())
 
     @validate_call
     @weave.op
