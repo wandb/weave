@@ -81,13 +81,6 @@ def test_from_obj_unwraps_nested_weave_object():
     assert scorer.default_params == NestedParams(temperature=0.9, top_p=0.8)
 
 
-# auto_summarize picks its branch from the type of data[0]. A list whose first
-# row is a pydantic BaseModel but whose later rows are WeaveDicts (dict
-# subclasses, e.g. after a trace-server roundtrip) used to crash with
-# AttributeError, because model_dump was called on every item. The fix guards
-# the conversion per element.
-
-
 class _Score(BaseModel):
     correct: bool
     confidence: float
@@ -98,16 +91,18 @@ def _make_weave_dict(payload: dict) -> WeaveDict:
 
 
 @pytest.mark.trace_server
-def test_auto_summarize_mixed_basemodel_and_weave_dict():
-    """First row is a BaseModel, later rows are WeaveDicts: aggregate, don't crash."""
-    data = [
-        _Score(correct=True, confidence=0.9),
+@pytest.mark.parametrize("model_index", [0, 1, 2])
+def test_auto_summarize_mixed_basemodel_and_weave_dict(model_index):
+    """Trace round-trips can leave a WeaveDict or a BaseModel first."""
+    data: list[WeaveDict | _Score] = [
         _make_weave_dict({"correct": False, "confidence": 0.4}),
         _make_weave_dict({"correct": True, "confidence": 0.7}),
     ]
-    result = auto_summarize(data)
-    assert result["correct"] == {"true_count": 2, "true_fraction": 2 / 3}
-    assert abs(result["confidence"]["mean"] - (0.9 + 0.4 + 0.7) / 3) < 1e-9
+    data.insert(model_index, _Score(correct=True, confidence=0.9))
+    assert auto_summarize(data) == {
+        "correct": {"true_count": 2, "true_fraction": 2 / 3},
+        "confidence": {"mean": pytest.approx(2 / 3)},
+    }
 
 
 # A row whose model or scorer raised is recorded as an empty dict.
@@ -133,6 +128,10 @@ class _Passed(BaseModel):
             [{}, {}, _Passed(passed=True), _Passed(passed=True)],
             {"passed": {"true_count": 2, "true_fraction": 0.5}},
         ),
+        (
+            [{"judge": {"passed": False}}, {}, {"judge": _Passed(passed=True)}],
+            {"judge": {"passed": {"true_count": 1, "true_fraction": 1 / 3}}},
+        ),
         ([True, True, {}, {}], {"true_count": 2, "true_fraction": 0.5}),
         ([{}, {}, True, True], {"true_count": 2, "true_fraction": 0.5}),
         (
@@ -144,6 +143,7 @@ class _Passed(BaseModel):
         "dict",
         "basemodel-last",
         "basemodel-first",
+        "nested-mixed-with-unscored",
         "bool-last",
         "bool-first",
         "nested",
