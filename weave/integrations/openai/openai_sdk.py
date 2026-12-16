@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -26,14 +29,18 @@ from openai.types.chat.chat_completion_message_tool_call import (
 )
 
 import weave
+from weave.conversation import LLM, Turn, Usage
+from weave.conversation.conversation import _hide_error_message
 from weave.integrations.integration_metadata import (
     library_integration,
     with_integration_metadata,
 )
+from weave.integrations.openai import decisions
 from weave.integrations.openai_agents._otel_context import (
     has_active_sampled_model_span,
 )
 from weave.integrations.patcher import MultiPatcher, NoOpPatcher, SymbolPatcher
+from weave.integrations.typesafe.typesafe_sdk import _ambient_parent, _started_turn
 from weave.trace.autopatch import IntegrationSettings, OpSettings
 from weave.trace.call import Call
 from weave.trace.op import (
@@ -41,6 +48,7 @@ from weave.trace.op import (
     _default_on_input_handler,
 )
 from weave.trace.op_protocol import Op, ProcessedInputs
+from weave.trace.settings import should_disable_weave
 from weave.utils.stream_metrics import (
     WEAVE_STREAM_START_TIME,
     add_time_to_first_token_to_dict,
@@ -833,6 +841,84 @@ def create_wrapper_responses_async(
     return wrapper
 
 
+@contextmanager
+def _trace_decisions(kwargs: dict[str, Any]) -> Iterator[Callable[[Any], None] | None]:
+    if should_disable_weave():
+        yield None
+        return
+    with ExitStack() as spans:
+        try:
+            capture = decisions.capture_content()
+            model, messages, instructions, attrs = decisions.request(kwargs, capture)
+            turn = _started_turn()
+            parent = None if turn else _ambient_parent()
+            provenance = {
+                **OPENAI_INTEGRATION.as_otel_attributes(),
+                "weave.integration.operation": decisions.OPERATION,
+            }
+            if turn is None and parent is None:
+                turn = spans.enter_context(Turn(agent_name="openai SDK"))
+                turn.set_attributes(provenance)
+            if turn is not None:
+                llm = turn.start_llm(model=model, provider_name="openai")
+            else:
+                llm = LLM(model=model, provider_name="openai")
+                llm._parent_otel_context = parent
+            spans.enter_context(llm)
+            llm.input_messages = messages
+            llm.system_instructions = instructions
+            llm.set_attributes({**provenance, **attrs})
+        except Exception:
+            yield None
+            return
+
+        def finish(response: Any) -> None:
+            # Never parse raw or streaming responses on behalf of the caller.
+            with suppress(Exception):
+                if "answers" in vars(response):
+                    usage = response.usage.model_dump()
+                    _normalize_openai_cache_tokens(usage)
+                    usage["reasoning_tokens"] = (
+                        usage.get("output_tokens_details") or {}
+                    ).get("reasoning_tokens", 0)
+                    llm.record(
+                        output_messages=decisions.output(response) if capture else [],
+                        output_type="json",
+                        response_model=response.model,
+                        usage=Usage(**usage),
+                    )
+
+        try:
+            yield finish
+        except BaseException as error:
+            _hide_error_message(error)
+            raise
+
+
+def _wrap_decisions(original: Callable[..., Any]) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(original):
+
+        @functools.wraps(original)
+        async def async_create(*args: Any, **kwargs: Any) -> Any:
+            with _trace_decisions(kwargs) as finish:
+                result = await original(*args, **kwargs)
+                if finish is not None:
+                    finish(result)
+                return result
+
+        return async_create
+
+    @functools.wraps(original)
+    def create(*args: Any, **kwargs: Any) -> Any:
+        with _trace_decisions(kwargs) as finish:
+            result = original(*args, **kwargs)
+            if finish is not None:
+                finish(result)
+            return result
+
+    return create
+
+
 def get_openai_patcher(
     settings: IntegrationSettings | None = None,
 ) -> MultiPatcher | NoOpPatcher:
@@ -931,8 +1017,20 @@ def get_openai_patcher(
         }
     )
 
+    decision_patchers = []
+    if importlib.util.find_spec("openai.resources.decisions") is not None:
+        decision_patchers = [
+            SymbolPatcher(
+                lambda: importlib.import_module("openai.resources.decisions"),
+                method,
+                _wrap_decisions,
+            )
+            for method in ("Decisions.create", "AsyncDecisions.create")
+        ]
+
     _openai_patcher = MultiPatcher(
         [
+            *decision_patchers,
             SymbolPatcher(
                 lambda: importlib.import_module("openai.resources.chat.completions"),
                 "Completions.create",

@@ -6,7 +6,25 @@ import {
   addESMInstrumentation,
   suppressLoadOrderWarning,
 } from './instrumentations';
-import {asAttributes, libraryIntegration} from './integrationMetadata';
+import {
+  getCurrentConversation,
+  getCurrentTurn,
+  runIsolated,
+  Turn,
+} from '../genai';
+import {getGenaiState} from '../genai/context';
+import {hideErrorMessage} from '../genai/spanBase';
+import {
+  DECISIONS_CREATE,
+  decisionRequest,
+  decisionOutput,
+  traceDecision,
+} from './openaiDecisions';
+import {
+  asAttributes,
+  asOtelAttributes,
+  libraryIntegration,
+} from './integrationMetadata';
 import {getGlobalClient} from '../clientApi';
 import {InternalCall} from '../call';
 import {type WeaveClient} from '../weaveClient';
@@ -733,7 +751,73 @@ function wrapStreamForTracing(args: {
   });
 }
 
+function wrapDecisionsCreate(original: (...args: any[]) => any) {
+  return (...args: unknown[]) => {
+    if (!getGlobalClient()) return original(...args);
+    const parent = getCurrentTurn();
+    const conversation = getCurrentConversation();
+    return runIsolated(() => {
+      Object.assign(getGenaiState(), {
+        turn: parent ?? null,
+        conversation: conversation ?? null,
+      });
+      const {capture, questions, model, inputMessages, systemInstructions} =
+        decisionRequest(args);
+      const attributes = {
+        ...asOtelAttributes(OPENAI_INTEGRATION),
+        'weave.integration.operation': DECISIONS_CREATE,
+      };
+      const turn =
+        parent ??
+        Turn.create({
+          agentName: 'openai SDK',
+          conversationId: conversation?.conversationId,
+          attributes: conversation?.attributes,
+        });
+      if (!parent) turn.setAttributes(attributes);
+      const llm = turn.startLLM({
+        model,
+        providerName: 'openai',
+        systemInstructions,
+      });
+      llm.record({inputMessages});
+      llm.setAttributes(attributes);
+      if (questions)
+        llm.setAttributes({'openai.decisions.questions': questions});
+      return traceDecision(
+        () => original(...args),
+        body => {
+          const usage = body.usage;
+          llm.record({
+            outputType: 'json',
+            outputMessages: capture ? decisionOutput(body.answers) : [],
+            responseModel: body.model,
+            usage: usage && {
+              inputTokens: usage.input_tokens,
+              outputTokens: usage.output_tokens,
+              totalTokens: usage.total_tokens,
+              cacheReadInputTokens: usage.input_tokens_details?.cached_tokens,
+              cacheCreationInputTokens:
+                usage.input_tokens_details?.cache_write_tokens,
+              reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
+            },
+          });
+          llm.end();
+          if (!parent) turn.end();
+        },
+        reason => {
+          const error = reason instanceof Error ? reason : new Error();
+          hideErrorMessage(error);
+          llm.end({error});
+          if (!parent) turn.end({error});
+        }
+      );
+    });
+  };
+}
+
 interface OpenAIAPI {
+  decisions?: {create: any};
   baseURL?: string;
   chat: {
     completions: {
@@ -869,6 +953,17 @@ function wrapOpenAIClient<T extends OpenAIAPI>(openai: T): T {
     });
   }
 
+  const decisionsProxy = openai.decisions
+    ? new Proxy(openai.decisions, {
+        get(target, p, receiver) {
+          const value = Reflect.get(target, p, receiver);
+          return p === 'create'
+            ? wrapDecisionsCreate(value.bind(target))
+            : value;
+        },
+      })
+    : null;
+
   // Only create responses proxy if responses property exists
   const responsesProxy = openai.responses
     ? new Proxy(openai.responses, {
@@ -899,6 +994,7 @@ function wrapOpenAIClient<T extends OpenAIAPI>(openai: T): T {
       if (hasBetaChatApis && p === 'beta') {
         return betaProxy;
       }
+      if (p === 'decisions' && decisionsProxy) return decisionsProxy;
       if (p === 'responses' && responsesProxy) {
         return responsesProxy;
       }

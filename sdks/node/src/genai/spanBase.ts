@@ -6,6 +6,16 @@ import {
 } from '@opentelemetry/api';
 
 import {ATTR_ERROR_TYPE} from './semconv';
+import {globalSingleton} from '../utils/globalSingleton';
+
+const privateErrors = globalSingleton(
+  '_weave_private_errors',
+  () => new WeakSet<Error>()
+);
+
+export function hideErrorMessage(error: Error): void {
+  privateErrors.add(error);
+}
 
 /**
  * Init fields shared by every emitter's `create()` factory.
@@ -129,6 +139,13 @@ export abstract class SpanBase {
       ATTR_ERROR_TYPE,
       error.name || error.constructor?.name || 'Error'
     );
+    if (privateErrors.has(error)) {
+      const status = Object.getOwnPropertyDescriptor(error, 'status')?.value;
+      if (typeof status === 'number')
+        this.span.setAttribute('http.response.status_code', status);
+      this.span.setStatus({code: SpanStatusCode.ERROR});
+      return;
+    }
     this.span.setStatus({
       code: SpanStatusCode.ERROR,
       ...(error.message ? {message: error.message} : {}),

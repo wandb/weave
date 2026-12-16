@@ -15,7 +15,7 @@ import types
 import uuid
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from typing_extensions import Self, deprecated
@@ -147,12 +147,29 @@ _ADD_EVENT_DEPRECATION_MESSAGE = (
 )
 
 
+# The same exception can cross several span contexts before the caller catches it.
+_ErrorScope = list[tuple[BaseException, dict[str, int]]]
+_ERROR_SCOPES = "weave.conversation.error_scopes"
+
+
+def _error_scopes() -> tuple[_ErrorScope, ...]:
+    return cast(tuple[_ErrorScope, ...], otel_context.get_value(_ERROR_SCOPES) or ())
+
+
+def _hide_error_message(error: BaseException) -> None:
+    status = vars(error).get("status_code")
+    attributes = {"http.response.status_code": status} if type(status) is int else {}
+    for scope in _error_scopes():
+        scope.append((error, attributes))
+
+
 class _SpanBase(BaseModel):
     """Shared config for span classes that use ``model`` as a field name."""
 
     model_config = ConfigDict(protected_namespaces=())
 
     _otel_span: _OTelSpan | None = PrivateAttr(default=None)
+    _error_scope: _ErrorScope = PrivateAttr(default_factory=list)
     _otel_token: _OTelToken | None = PrivateAttr(default=None)
     # Explicit OTel parent context, set by a parent span's ``start_llm`` /
     # ``start_tool`` / ``start_subagent`` factories (see ``_thread_otel_context``)
@@ -205,8 +222,10 @@ class _SpanBase(BaseModel):
             kwargs["context"] = Context()
         self._otel_span = tracer.start_span(name, **kwargs)
         if set_current:
+            context = otel_trace.set_span_in_context(self._otel_span)
+            scopes = (*_error_scopes(), self._error_scope)
             self._otel_token = otel_context.attach(
-                otel_trace.set_span_in_context(self._otel_span)
+                otel_context.set_value(_ERROR_SCOPES, scopes, context)
             )
         # Stamp the active conversation's attributes on every span. Read from the
         # conversation contextvar (not OTel context) so they reach the root turn
@@ -224,6 +243,7 @@ class _SpanBase(BaseModel):
         SDK object recorded ``ended_at`` separately from when ``end()`` was
         called (e.g. the batch-logging path).
         """
+        self._error_scope.clear()
         if not _OTEL_AVAILABLE or self._otel_span is None:
             return
         if self._otel_span.is_recording():
@@ -278,6 +298,11 @@ class _SpanBase(BaseModel):
             if error_class.__module__ != "builtins":
                 error_type = f"{error_class.__module__}.{error_type}"
             span.set_attribute("error.type", error_type)
+            for private, attributes in self._error_scope:
+                if error is private:
+                    span.set_status(StatusCode.ERROR)
+                    span.set_attributes(attributes)
+                    return self
             span.set_status(StatusCode.ERROR, str(error))
             span.record_exception(error)
         return self
