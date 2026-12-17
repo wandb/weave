@@ -29,7 +29,11 @@ from openai.types.chat.chat_completion_message_tool_call import (
 
 import weave
 from weave.conversation import LLM, Turn, Usage
-from weave.conversation.conversation import _hide_error_message
+from weave.conversation.conversation import (
+    _ambient_parent,
+    _hide_error_message,
+    _started_turn,
+)
 from weave.integrations.integration_metadata import (
     library_integration,
     with_integration_metadata,
@@ -39,7 +43,6 @@ from weave.integrations.openai_agents._otel_context import (
     has_active_sampled_model_span,
 )
 from weave.integrations.patcher import MultiPatcher, NoOpPatcher, SymbolPatcher
-from weave.integrations.typesafe.typesafe_sdk import _ambient_parent, _started_turn
 from weave.trace.autopatch import IntegrationSettings, OpSettings
 from weave.trace.call import Call
 from weave.trace.op import (

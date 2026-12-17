@@ -100,7 +100,14 @@ def _redact_input_json(value: Any) -> Any:
             name = key.lower().replace("-", "").replace("_", "")
             if (
                 should_redact(key)
-                or name in {"authheaders", "authorization"}
+                or name
+                in {
+                    "authheaders",
+                    "authorization",
+                    "password",
+                    "accesstoken",
+                    "clientsecret",
+                }
                 or name.endswith("apikey")
             ):
                 result[key] = REDACTED_VALUE

@@ -68,6 +68,14 @@ export function getCurrentTurn(): Turn | undefined {
   return getGenaiState().turn ?? undefined;
 }
 
+export function activeTurn(): Turn | undefined {
+  const turn = getCurrentTurn();
+  if (!turn || (turn as unknown as {_ended?: boolean})._ended) {
+    return undefined;
+  }
+  return turn;
+}
+
 /** Returns the current LLM, or undefined. */
 export function getCurrentLLM(): LLM | undefined {
   return getGenaiState().llm ?? undefined;

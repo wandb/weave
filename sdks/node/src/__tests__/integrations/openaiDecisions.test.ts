@@ -69,6 +69,7 @@ function decisionsClient(fetch: typeof globalThis.fetch, retries = 0) {
 for (const mode of [
   'await',
   'deferred',
+  'deferred raw',
   'withResponse',
   'asResponse',
   'both',
@@ -80,6 +81,14 @@ for (const mode of [
       if (bodies.length === 1)
         expect(new Headers(options?.headers).get('x-test')).toBe('present');
       bodies.push(JSON.parse(String(options?.body)));
+      if (mode === 'deferred') {
+        return new Response(
+          ' '.repeat(262144) + JSON.stringify(sample.response),
+          {
+            headers: {'content-type': 'application/json'},
+          }
+        );
+      }
       return Response.json(sample.response, {
         headers: {'x-request-id': 'test-id'},
       });
@@ -93,9 +102,9 @@ for (const mode of [
     const promise = decisionsClient(fetch).create(request, {
       headers: {'x-test': 'present'},
     });
+    if (mode === 'deferred' || mode === 'deferred raw')
+      await new Promise<void>(resolve => setImmediate(resolve));
     if (mode === 'await' || mode === 'deferred') {
-      if (mode === 'deferred')
-        await new Promise<void>(resolve => setImmediate(resolve));
       const result = await promise;
       expect(await promise).toBe(result);
       expect(result).toEqual(baseline);
@@ -157,7 +166,14 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
             type: 'input_image',
             enabled: false,
             nested: [
-              {api_key: 'secret', apiKey: 'secret', 'x-api-key': 'secret'},
+              {
+                api_key: 'secret',
+                apiKey: 'secret',
+                'x-api-key': 'secret',
+                password: 'secret',
+                access_token: 'secret',
+                clientSecret: 'secret',
+              },
             ],
           },
         },
@@ -255,7 +271,14 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
     type: 'input_image',
     enabled: false,
     nested: [
-      {api_key: 'REDACTED', apiKey: 'REDACTED', 'x-api-key': 'REDACTED'},
+      {
+        api_key: 'REDACTED',
+        apiKey: 'REDACTED',
+        'x-api-key': 'REDACTED',
+        password: 'REDACTED',
+        access_token: 'REDACTED',
+        clientSecret: 'REDACTED',
+      },
     ],
   });
   expect(user.parts[1].content).toBe('classify this');
@@ -382,16 +405,16 @@ for (const setupFails of [false, true]) {
           throw new Error('span setup failed');
         };
       }
-      const error = await client
-        .create(sample.request)
-        .catch((err: Error) => err);
-      expect(error).toBeInstanceOf(Error);
-      if (!(error instanceof Error)) return;
-
-      expect(error.message).toContain('secret');
-      tool.end({error});
-      sub.end({error});
-      turn.end({error: new Error('different')});
+      const request = client.create(sample.request);
+      const raw = request.asResponse().catch((error: Error) => {
+        expect(error.message).toContain('secret');
+        tool.end({error});
+        sub.end({error});
+        turn.end({error: new Error('different')});
+        return error;
+      });
+      const parsed = request.catch((error: Error) => error);
+      expect(await raw).toBe(await parsed);
     });
     const spans = exporter.getFinishedSpans();
     expect(spans.length).toBe(setupFails ? 3 : 4);
@@ -533,4 +556,18 @@ test('Decisions inherits the user when a conversation has no turn', async () => 
     expect(span.attributes['user.id']).toBe('user-123');
     expect(span.attributes['user.email']).toBe('ada@example.com');
   }
+});
+
+test('Decisions ignores a turn ended in another context', async () => {
+  const exporter = getExporter();
+  const client = decisionsClient(async () => Response.json(sample.response));
+  await runIsolated(async () => {
+    const turn = Turn.create({agentName: 'outer'});
+    runIsolated(() => turn.end());
+    await client.create(sample.request);
+  });
+  const spans = exporter.getFinishedSpans();
+  const chat = findSpan(spans, 'chat gpt-6-luna');
+  const turn = findSpan(spans, 'invoke_agent openai SDK');
+  expect(chat.parentSpanId).toBe(turn.spanContext().spanId);
 });

@@ -165,6 +165,9 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
                                 "api_key": "secret",
                                 "apiKey": "secret",
                                 "x-api-key": "secret",
+                                "password": "secret",
+                                "access_token": "secret",
+                                "clientSecret": "secret",
                             }
                         ],
                     },
@@ -262,7 +265,14 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
         "type": "input_image",
         "label": False,
         "nested": [
-            {"api_key": "REDACTED", "apiKey": "REDACTED", "x-api-key": "REDACTED"}
+            {
+                "api_key": "REDACTED",
+                "apiKey": "REDACTED",
+                "x-api-key": "REDACTED",
+                "password": "REDACTED",
+                "access_token": "REDACTED",
+                "clientSecret": "REDACTED",
+            }
         ],
     }
     assert [p["content"] for p in assistant["parts"]] == ["no", "next"]

@@ -104,7 +104,13 @@ function texts(value: string | Item[], role: string): string[] {
         JSON.stringify(part.data, (key, value) => {
           const name = key.toLowerCase().replace(/[-_]/g, '');
           return name.endsWith('apikey') ||
-            ['authheaders', 'authorization'].includes(name)
+            [
+              'authheaders',
+              'authorization',
+              'password',
+              'accesstoken',
+              'clientsecret',
+            ].includes(name)
             ? 'REDACTED'
             : value;
         }),
@@ -286,41 +292,34 @@ export function traceDecision(
   let mode: 'raw' | 'parsed' | undefined;
   let closed = false;
   let copy: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  const stopCopy = () => copy?.cancel().catch(() => {});
-  // The request may be ignored or awaited later. Bound the extra read and
-  // release it as soon as the caller takes over, including on raw cancellation.
+  // A caller may read a completed response later or ignore it altogether.
+  // Capture a copy only while no reader is selected. Stop on raw cancellation.
   const readCopy = async (response: Response) => {
     copy = response.clone().body?.getReader();
     if (!copy) return {};
     const decoder = new TextDecoder();
     let text = '';
-    let bytes = 0;
     for (;;) {
       const {done, value} = await copy.read();
       if (mode) return {};
       if (done) return JSON.parse(text + decoder.decode());
-      bytes += value.length;
-      if (bytes > 262144) {
-        stopCopy();
-        return {};
-      }
       text += decoder.decode(value, {stream: true});
     }
   };
+  const failure = (error: unknown) => {
+    // HTTP errors can reach the raw reader before the parsed reader.
+    // A later parse can also reject after headers were already returned.
+    fail(error, closed);
+    closed = true;
+  };
   const observe = (read: typeof mode, raw?: Promise<Response>) => {
-    const failure = (error: unknown) => {
-      if (read !== mode) return;
-      // A later parse can reject after the caller already got headers.
-      fail(error, closed);
-      closed = true;
-    };
     const success = async (body: Item) => {
       if (closed || read !== mode) return;
       if (!read) {
         try {
           body = await readCopy(body as Response);
         } catch (error) {
-          failure(error);
+          if (!mode) failure(error);
           return;
         }
         if (mode) return;
@@ -347,7 +346,7 @@ export function traceDecision(
       const read = raw ? 'raw' : 'parsed';
       if (mode !== 'parsed' && mode !== read) {
         mode = read;
-        stopCopy();
+        copy?.cancel().catch(() => {});
         observe(read, raw);
       }
       return raw ?? original(...args);

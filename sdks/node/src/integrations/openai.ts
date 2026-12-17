@@ -6,13 +6,8 @@ import {
   addESMInstrumentation,
   suppressLoadOrderWarning,
 } from './instrumentations';
-import {
-  getCurrentConversation,
-  getCurrentTurn,
-  runIsolated,
-  Turn,
-} from '../genai';
-import {getGenaiState} from '../genai/context';
+import {getCurrentConversation, runIsolated, Turn} from '../genai';
+import {activeTurn, getGenaiState} from '../genai/context';
 import {SpanBase} from '../genai/spanBase';
 import {
   DECISIONS_CREATE,
@@ -754,7 +749,7 @@ function wrapStreamForTracing(args: {
 function wrapDecisionsCreate(original: (...args: any[]) => any) {
   return (...args: unknown[]) => {
     if (!getGlobalClient()) return original(...args);
-    const parent = getCurrentTurn();
+    const parent = activeTurn();
     const conversation = getCurrentConversation();
     return runIsolated(() => {
       Object.assign(getGenaiState(), {

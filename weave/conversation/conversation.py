@@ -1678,6 +1678,25 @@ def get_current_llm() -> LLM | None:
     return _current_llm.get()
 
 
+def _started_turn() -> Turn | None:
+    turn = get_current_turn()
+    if turn is None or getattr(turn, "_ended", True):
+        return None
+    if getattr(turn, "_otel_span", None) is None:
+        return None
+    return turn
+
+
+def _ambient_parent() -> Any | None:
+    span = otel_trace.get_current_span()
+    span_context = span.get_span_context()
+    if not span_context.is_valid or not span_context.trace_flags.sampled:
+        return None
+    if span_context.is_remote or span.is_recording():
+        return otel_trace.set_span_in_context(span)
+    return None
+
+
 def _to_ns(dt: datetime | None) -> int | None:
     """Convert a datetime to nanoseconds since epoch, or None."""
     return int(dt.timestamp() * 1_000_000_000) if dt is not None else None
