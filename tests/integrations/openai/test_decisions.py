@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
+import sys
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -351,13 +353,14 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
         assert "gen_ai.input.messages" not in attrs
     else:
         assert "openai.decisions.questions" not in attrs
-        assert sent[0]["questions"]
-        if field in {"levels", "choices", "instructions"}:
-            assert any(
-                q.get(field)
-                for q in sent[0]["questions"]
-                if not isinstance(q.get(field), str)
-            )
+        if field in {"questions", "choices"}:
+            assert sent[0]["questions"] == _REQUEST["questions"]
+        elif field == "levels":
+            assert sent[0]["questions"][-1]["levels"] == [{"label": "ok"}]
+        elif field == "instructions":
+            assert sent[0]["questions"][0]["instructions"] == [
+                {"type": "input_text", "text": "test"}
+            ]
     assert "secret" not in str(attrs)
 
 
@@ -419,6 +422,38 @@ def test_decisions_error(
             assert not span.status.description
             assert not span.events
             assert span.attributes["http.response.status_code"] == 400
+
+
+def test_decisions_task_group_error(
+    exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.version_info < (3, 11):
+        pytest.skip("TaskGroup requires Python 3.11")
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "false")
+
+    async def fail(request: Any) -> Any:
+        return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
+
+    async def run() -> None:
+        async with openai.AsyncOpenAI(
+            api_key="test",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fail)),
+        ) as client:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(client.decisions.create(**_REQUEST))
+
+    with (
+        pytest.raises(builtins.ExceptionGroup) as caught,
+        Conversation(agent_name="test") as conversation,
+    ):
+        with conversation.start_turn():
+            asyncio.run(run())
+    assert isinstance(caught.value.exceptions[0], openai.BadRequestError)
+    chat, turn = exporter.get_finished_spans()
+    assert turn.attributes["error.type"] == "ExceptionGroup"
+    assert turn.status.status_code.name == "ERROR"
+    assert "sensitive input" not in turn.to_json()
+    assert "sensitive input" not in chat.to_json()
 
 
 def test_decisions_raw(exporter: InMemorySpanExporter) -> None:

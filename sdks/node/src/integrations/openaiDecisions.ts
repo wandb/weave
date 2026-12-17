@@ -185,7 +185,8 @@ export function decisionRequest(args: unknown[]) {
       if (typeof requested === 'string') model = requested;
       if (capture) {
         const input = field(body, 'input');
-        if (plain(input)) history(input, inputMessages, systemInstructions);
+        if (input !== undefined && plain(input))
+          history(input, inputMessages, systemInstructions);
         questions = questionsJson(field(body, 'questions'), limit);
       }
     }
@@ -257,18 +258,18 @@ export function decisionOutput(answers: Item[]): Message[] {
     : [];
 }
 
-// OpenAI caches the parsed result. Observe that same result on the first
-// read, without consuming the body when the caller only asks for headers.
+// Observe OpenAI's cached parser only when the caller requests parsed data.
+// A raw-only read must leave the body available and finish at headers.
 export function traceDecision(
   invoke: () => any,
   finish: (body: Item) => void,
-  fail: (error: unknown) => void
+  fail: (error: unknown, closed: boolean) => void
 ): any {
   let promise;
   try {
     promise = invoke();
   } catch (error) {
-    fail(error);
+    fail(error, false);
     throw error;
   }
   if (typeof promise?.asResponse !== 'function') {
@@ -276,7 +277,8 @@ export function traceDecision(
     return promise;
   }
   const then = promise.then.bind(promise);
-  let observing = false;
+  let parsing = false;
+  let closed = false;
   for (const method of [
     'then',
     'catch',
@@ -286,18 +288,27 @@ export function traceDecision(
   ]) {
     const original = promise[method].bind(promise);
     promise[method] = (...args: unknown[]) => {
-      if (!observing) {
-        observing = true;
-        const raw = method === 'asResponse' ? original(...args) : undefined;
+      const raw = method === 'asResponse' ? original(...args) : undefined;
+      if (!parsing && (!raw || !closed)) {
+        parsing = !raw;
+        const success = (body: Item) => {
+          if (closed || (raw && parsing)) return;
+          closed = true;
+          finish(raw ? {} : (body ?? {}));
+        };
+        const failure = (error: unknown) => {
+          // A later parse can reject after the caller already got headers.
+          fail(error, closed);
+          closed = true;
+        };
         const observed = raw
-          ? raw.then(() => finish({}), fail)
-          : then((body: Item) => finish(body ?? {}), fail);
+          ? raw.then(success, failure)
+          : then(success, failure);
         observed.catch(() => {
           // An exporter failure must not replace the SDK result or error.
         });
-        if (raw) return raw;
       }
-      return original(...args);
+      return raw ?? original(...args);
     };
   }
   return promise;

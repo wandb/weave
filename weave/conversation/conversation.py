@@ -10,7 +10,9 @@ attributes when used as context managers.
 
 from __future__ import annotations
 
+import builtins
 import logging
+import sys
 import traceback
 import types
 import uuid
@@ -165,18 +167,24 @@ def _hide_error_message(error: BaseException) -> None:
 
 
 def _has_private_cause(error: BaseException, scope: _ErrorScope) -> bool:
-    # Python includes both explicit causes and implicit context in tracebacks.
+    # Python formats chained errors and all members of a TaskGroup failure.
+    pending = [error]
     seen: set[int] = set()
-    while id(error) not in seen:
-        seen.add(id(error))
-        cause = error.__cause__
-        if cause is None and not error.__suppress_context__:
-            cause = error.__context__
-        if cause is None:
-            return False
-        if any(cause is private for private, _ in scope):
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if any(current is private for private, _ in scope):
             return True
-        error = cause
+        if sys.version_info >= (3, 11) and isinstance(
+            current, builtins.BaseExceptionGroup
+        ):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        elif current.__context__ is not None and not current.__suppress_context__:
+            pending.append(current.__context__)
     return False
 
 
@@ -322,9 +330,7 @@ class _SpanBase(BaseModel):
                     return self
             span.set_status(StatusCode.ERROR, str(error))
             if self._error_scope and _has_private_cause(error, self._error_scope):
-                stack = traceback.format_exception(
-                    type(error), error, error.__traceback__, chain=False
-                )
+                stack = traceback.format_tb(error.__traceback__)
                 span.record_exception(
                     error, attributes={"exception.stacktrace": "".join(stack)}
                 )

@@ -66,7 +66,7 @@ function decisionsClient(fetch: typeof globalThis.fetch, retries = 0) {
   return wrapOpenAI(wrapOpenAI(client)).decisions;
 }
 
-for (const mode of ['await', 'withResponse', 'asResponse']) {
+for (const mode of ['await', 'withResponse', 'asResponse', 'both']) {
   test(`Decisions preserves ${mode} and records one model span`, async () => {
     const exporter = getExporter();
     const bodies: unknown[] = [];
@@ -91,6 +91,13 @@ for (const mode of ['await', 'withResponse', 'asResponse']) {
       const result = await promise;
       expect(await promise).toBe(result);
       expect(result).toEqual(baseline);
+    } else if (mode === 'both') {
+      const [raw, {data, response}] = await Promise.all([
+        promise.asResponse(),
+        promise.withResponse(),
+      ]);
+      expect(raw).toBe(response);
+      expect(data).toEqual(baseline);
     } else if (mode === 'withResponse') {
       const {data, response} = await promise.withResponse();
       expect(data).toEqual(baseline);
@@ -389,7 +396,7 @@ test('Decisions works without tracing initialized', async () => {
   expect(exporter.getFinishedSpans()).toHaveLength(0);
 });
 
-for (const mode of ['await', 'withResponse']) {
+for (const mode of ['await', 'withResponse', 'after headers']) {
   test(`Decisions hides the SDK parse error from parents on ${mode}`, async () => {
     const exporter = getExporter();
     const client = decisionsClient(
@@ -400,7 +407,8 @@ for (const mode of ['await', 'withResponse']) {
       const turn = Turn.create({agentName: 'outer'});
       const tool = turn.startTool({name: 'lookup'});
       const promise = client.create(sample.request);
-      const result = mode === 'await' ? promise : promise.withResponse();
+      if (mode === 'after headers') await promise.asResponse();
+      const result = mode === 'withResponse' ? promise.withResponse() : promise;
       const error = await result.catch((e: Error) => e);
       expect(error).toBeInstanceOf(SyntaxError);
       if (!(error instanceof Error)) return;
@@ -412,7 +420,7 @@ for (const mode of ['await', 'withResponse']) {
     const spans = exporter.getFinishedSpans();
     expect(spans).toHaveLength(4);
     expect(spans[3].status.message).toContain('secret');
-    for (const span of spans.slice(0, 3)) {
+    for (const span of spans.slice(mode === 'after headers' ? 1 : 0, 3)) {
       expect(span.status.code).toBe(SpanStatusCode.ERROR);
       expect(span.attributes['error.type']).toBe('SyntaxError');
       expect(JSON.stringify([span.status, span.events])).not.toContain(

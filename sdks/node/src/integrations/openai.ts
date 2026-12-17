@@ -812,9 +812,10 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
           llm?.end();
           if (!parent) turn.end();
         },
-        reason => {
+        (reason, closed) => {
           const error = reason instanceof Error ? reason : new Error();
           SpanBase.hideErrorMessage(turn, error);
+          if (closed) return;
           llm?.end({error});
           if (!parent) turn.end({error});
         }
