@@ -212,7 +212,11 @@ def _repeats_private_error(error: BaseException, private: BaseException) -> bool
                 not msg.isalnum() or msg in re.findall(r"[^\W_]+", text)
             ):
                 return True
-            if repr(msg) in text or json.dumps(msg) in text:
+            if (
+                repr(msg) in text
+                or json.dumps(msg) in text
+                or json.dumps(msg, ensure_ascii=False) in text
+            ):
                 return True
         # A TaskGroup can propagate a single failure inside an ExceptionGroup.
         if not (
