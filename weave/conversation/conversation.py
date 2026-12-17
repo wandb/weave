@@ -166,8 +166,11 @@ def _hide_error_message(error: BaseException) -> None:
         scope.append((error, attributes))
 
 
-def _has_private_cause(error: BaseException, scope: _ErrorScope) -> bool:
+def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
     # Python formats chained errors and all members of a TaskGroup failure.
+    if not scope:
+        return []
+    found: _ErrorScope = []
     pending = [error]
     seen: set[int] = set()
     while pending:
@@ -175,17 +178,17 @@ def _has_private_cause(error: BaseException, scope: _ErrorScope) -> bool:
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if any(current is private for private, _ in scope):
-            return True
+        found.extend(entry for entry in scope if current is entry[0])
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
         if sys.version_info >= (3, 11) and isinstance(
             current, builtins.BaseExceptionGroup
         ):
             pending.extend(current.exceptions)
         if current.__cause__ is not None:
             pending.append(current.__cause__)
-        elif current.__context__ is not None and not current.__suppress_context__:
+        elif current.__context__ is not None:
             pending.append(current.__context__)
-    return False
+    return found
 
 
 class _SpanBase(BaseModel):
@@ -323,13 +326,20 @@ class _SpanBase(BaseModel):
             if error_class.__module__ != "builtins":
                 error_type = f"{error_class.__module__}.{error_type}"
             span.set_attribute("error.type", error_type)
-            for private, attributes in self._error_scope:
-                if error is private or any(arg is private for arg in error.args):
+            causes = _private_causes(error, self._error_scope)
+            for private, attributes in causes:
+                # A wrapper can repeat the provider message even with "from None".
+                message = private.args[0] if private.args else None
+                if (
+                    error is private
+                    or any(arg is private for arg in error.args)
+                    or (isinstance(message, str) and message and message in str(error))
+                ):
                     span.set_status(StatusCode.ERROR)
                     span.set_attributes(attributes)
                     return self
             span.set_status(StatusCode.ERROR, str(error))
-            if self._error_scope and _has_private_cause(error, self._error_scope):
+            if causes:
                 stack = traceback.format_tb(error.__traceback__)
                 span.record_exception(
                     error, attributes={"exception.stacktrace": "".join(stack)}

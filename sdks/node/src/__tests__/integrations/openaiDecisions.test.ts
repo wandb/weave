@@ -1,6 +1,6 @@
 import {SpanStatusCode} from '@opentelemetry/api';
 import OpenAI from 'openai7';
-import {Conversation, runIsolated, Turn} from '../../genai';
+import {Conversation, flushOTel, runIsolated, Turn} from '../../genai';
 import {wrapOpenAI} from '../../integrations/openai';
 import {
   clearGlobalClient,
@@ -72,30 +72,30 @@ for (const mode of [
   'deferred raw',
   'withResponse',
   'asResponse',
+  'headers then await',
   'both',
 ]) {
   test(`Decisions preserves ${mode} and records one model span`, async () => {
     const exporter = getExporter();
-    let chunks = 0;
+    let pulls = 0;
     const bodies: unknown[] = [];
     const fetch = async (_url: unknown, options?: RequestInit) => {
       if (bodies.length === 1)
         expect(new Headers(options?.headers).get('x-test')).toBe('present');
       bodies.push(JSON.parse(String(options?.body)));
       if (mode === 'deferred' && bodies.length === 2) {
-        const padding = new Uint8Array(64 * 1024).fill(32);
-        const stream = new ReadableStream({
-          pull(controller) {
-            if (++chunks <= 32) {
-              controller.enqueue(padding);
-            } else {
+        const stream = new ReadableStream(
+          {
+            pull(controller) {
+              pulls++;
               controller.enqueue(
                 new TextEncoder().encode(JSON.stringify(sample.response))
               );
               controller.close();
-            }
+            },
           },
-        });
+          {highWaterMark: 0}
+        );
         return new Response(stream, {
           headers: {'content-type': 'application/json'},
         });
@@ -115,11 +115,15 @@ for (const mode of [
     });
     if (mode === 'deferred' || mode === 'deferred raw')
       await new Promise<void>(resolve => setImmediate(resolve));
-    if (mode === 'deferred') expect(chunks).toBeLessThan(32);
+    if (mode === 'deferred') expect(pulls).toBe(0);
     if (mode === 'await' || mode === 'deferred') {
       const result = await promise;
       expect(await promise).toBe(result);
       expect(result).toEqual(baseline);
+    } else if (mode === 'headers then await') {
+      await promise.asResponse();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(await promise).toEqual(baseline);
     } else if (mode === 'both') {
       const [raw, {data, response}] = await Promise.all([
         promise.asResponse(),
@@ -134,6 +138,7 @@ for (const mode of [
     } else {
       const response = await promise.asResponse();
       expect(await response.json()).toEqual(sample.response);
+      await flushOTel();
     }
     expect(bodies).toEqual([sample.request, sample.request]);
     const spans = exporter.getFinishedSpans();
@@ -152,7 +157,7 @@ for (const mode of [
     expect(JSON.parse(String(attrs['openai.decisions.questions']))).toEqual(
       sample.request.questions
     );
-    if (mode === 'asResponse') {
+    if (mode === 'asResponse' || mode === 'deferred raw') {
       expect(attrs['gen_ai.output.messages']).toBeUndefined();
       return;
     }
@@ -477,7 +482,7 @@ for (const mode of ['await', 'withResponse', 'after headers']) {
     });
     const spans = exporter.getFinishedSpans();
     expect(spans).toHaveLength(4);
-    for (const span of spans.slice(mode === 'after headers' ? 1 : 0, 3)) {
+    for (const span of spans.slice(0, 3)) {
       expect(span.status.code).toBe(SpanStatusCode.ERROR);
       expect(span.attributes['error.type']).toBe('SyntaxError');
       expect(span.status.message).toBeFalsy();
@@ -498,6 +503,7 @@ test('Decisions asResponse returns headers before the body is ready', async () =
   await new Promise<void>(resolve => setImmediate(resolve));
   const response = await promise.asResponse();
   expect(response.bodyUsed).toBe(false);
+  await flushOTel();
   expect(exporter.getFinishedSpans()).toHaveLength(2);
   await response.body?.cancel();
 });
@@ -524,12 +530,13 @@ test('Decisions skips hidden overrides and malformed answers', async () => {
   expect(attrs[0]['gen_ai.output.messages']).toBeUndefined();
 });
 
-test('Decisions finishes a request even when the caller ignores the response', async () => {
+test('Decisions finishes an unread response on flush', async () => {
   const exporter = getExporter();
   const response = Response.json(sample.response);
   const client = decisionsClient(async () => response);
   void client.create(sample.request);
   await new Promise<void>(resolve => setImmediate(resolve));
+  await flushOTel();
   expect(response.bodyUsed).toBe(false);
   expect(exporter.getFinishedSpans()).toHaveLength(2);
 });

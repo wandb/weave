@@ -56,6 +56,10 @@ export function getWeaveTracerProvider(): BasicTracerProvider | null {
   return state.genAi.provider?.tracerProvider ?? null;
 }
 
+export function getUnreadDecisions() {
+  return state.genAi.provider?.unreadDecisions;
+}
+
 /**
  * The project the cached provider routes to, or `null` if none is built yet.
  * Lets `init()` detect a project switch and decide to tear the provider down.
@@ -74,6 +78,7 @@ export function shutdownWeaveTracerProvider(): void {
   if (!cached) {
     return;
   }
+  cached.unreadDecisions.forEach(end => end());
   void cached.tracerProvider.shutdown().catch(() => {
     // Nothing actionable if the old provider fails to drain; we're replacing it.
   });
@@ -106,7 +111,11 @@ function getOrBuildProvider(client: WeaveClient): BasicTracerProvider {
       new OpLinkSpanProcessor(getGlobalClient),
     ],
   });
-  state.genAi.provider = {tracerProvider, projectId: client.projectId};
+  state.genAi.provider = {
+    tracerProvider,
+    projectId: client.projectId,
+    unreadDecisions: new Set(),
+  };
   registerBeforeExitHookOnce();
   return tracerProvider;
 }
@@ -125,6 +134,7 @@ function registerBeforeExitHookOnce(): void {
       return;
     }
     try {
+      cached.unreadDecisions.forEach(end => end());
       await cached.tracerProvider.shutdown();
     } catch {
       // If shutdown fails we have no good place to surface it — the

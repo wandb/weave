@@ -1,3 +1,6 @@
+/// <reference lib="es2021.weakref" />
+
+import {getUnreadDecisions} from '../genai/provider';
 import type {Message} from '../genai/types';
 
 type Item = Record<string, any>;
@@ -270,8 +273,31 @@ export function decisionOutput(answers: Item[]): Message[] {
     : [];
 }
 
-// Observe OpenAI's cached parser only when the caller requests parsed data.
-// A raw-only read must leave the body available and finish at headers.
+// Do not keep an ignored APIPromise alive just to finish its span.
+const ignored = new FinalizationRegistry<() => void>(end => end());
+
+function waitForReader(
+  promise: object,
+  pending: Set<() => void>,
+  finish: (body: Item) => void
+) {
+  const claim = () => {
+    ignored.unregister(end);
+    return pending.delete(end);
+  };
+  const end = () => {
+    if (!claim()) return;
+    try {
+      finish({});
+    } catch {
+      // An exporter failure must not interrupt shutdown.
+    }
+  };
+  pending.add(end);
+  ignored.register(promise, end, end);
+  return claim;
+}
+
 export function traceDecision(
   invoke: () => any,
   finish: (body: Item) => void,
@@ -288,81 +314,40 @@ export function traceDecision(
     finish({});
     return promise;
   }
-  const then = promise.then.bind(promise);
-  let mode: 'raw' | 'parsed' | undefined;
+  const pending = getUnreadDecisions();
+  let claim: (() => boolean) | undefined;
+  let parsed = false;
   let closed = false;
-  let idle: ReturnType<typeof setTimeout> | undefined;
-  let copy: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  // A caller may read a completed response later or ignore it altogether.
-  // Capture a copy only while no reader is selected. Stop on raw cancellation.
-  const readCopy = async (response: Response) => {
-    copy = response.clone().body?.getReader();
-    if (!copy) return {};
-    const decoder = new TextDecoder();
-    let bytes = 0;
-    let text = '';
-    for (;;) {
-      const {done, value} = await copy.read();
-      if (mode) return {};
-      if (done) return JSON.parse(text + decoder.decode());
-      bytes += value.byteLength;
-      if (bytes >= 1024 * 1024) {
-        // Stop buffering. A late reader supplies the result. Close an
-        // abandoned request without output after 30 seconds.
-        copy.cancel().catch(() => {});
-        return new Promise<Item>(resolve => {
-          idle = setTimeout(() => resolve({}), 30_000);
-          idle.unref();
-        });
-      }
-      text += decoder.decode(value, {stream: true});
-    }
-  };
   const failure = (error: unknown) => {
     // HTTP errors can reach the raw reader before the parsed reader.
     // A later parse can also reject after headers were already returned.
     fail(error, closed);
     closed = true;
   };
-  const observe = (read: typeof mode, raw?: Promise<Response>) => {
-    const success = async (body: Item) => {
-      if (closed || read !== mode) return;
-      if (!read) {
-        try {
-          body = await readCopy(body as Response);
-        } catch (error) {
-          if (!mode) failure(error);
-          return;
-        }
-        if (mode) return;
-      }
-      closed = true;
-      finish(read === 'raw' ? {} : (body ?? {}));
-    };
-    const observed = raw ? raw.then(success, failure) : then(success, failure);
-    observed.catch(() => {
-      // An exporter failure must not replace the SDK result or error.
+  // Headers are enough to finish an unread request at flush or shutdown.
+  // Only the caller chooses whether to consume the body, even after asResponse().
+  promise
+    .asResponse()
+    .then(() => {
+      if (!parsed && pending) claim = waitForReader(promise, pending, finish);
+    }, failure)
+    .catch(() => {
+      // An exporter failure must not replace the SDK error.
     });
-  };
-  observe(undefined, promise.asResponse());
-  for (const method of [
-    'then',
-    'catch',
-    'finally',
-    'withResponse',
-    'asResponse',
-  ]) {
+  const then = promise.then.bind(promise);
+  for (const method of ['then', 'catch', 'finally', 'withResponse']) {
     const original = promise[method].bind(promise);
     promise[method] = (...args: unknown[]) => {
-      const raw = method === 'asResponse' ? original(...args) : undefined;
-      const read = raw ? 'raw' : 'parsed';
-      if (mode !== 'parsed' && mode !== read) {
-        mode = read;
-        clearTimeout(idle);
-        copy?.cancel().catch(() => {});
-        observe(read, raw);
+      if (!parsed) {
+        parsed = true;
+        if (claim && !claim()) closed = true;
+        then((body: Item) => {
+          if (!closed) finish(body ?? {});
+        }, failure).catch(() => {
+          // An exporter failure must not replace the SDK result or error.
+        });
       }
-      return raw ?? original(...args);
+      return original(...args);
     };
   }
   return promise;

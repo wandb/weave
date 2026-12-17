@@ -405,7 +405,7 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
 
 
 @pytest.mark.parametrize(
-    "outer", ["tool", "llm", "replacement", "implicit", "explicit", "wrapped"]
+    "outer", ["tool", "llm", "replacement", "implicit", "explicit", "wrapped", "copied"]
 )
 @pytest.mark.parametrize("capture", ["true", "false"])
 def test_decisions_error(
@@ -420,7 +420,7 @@ def test_decisions_error(
     def fail(request: Any) -> Any:
         return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
 
-    replaced = outer in {"replacement", "implicit", "explicit", "wrapped"}
+    replaced = outer in {"replacement", "implicit", "explicit", "wrapped", "copied"}
     expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
@@ -436,6 +436,8 @@ def test_decisions_error(
                 try:
                     client.decisions.create(**_REQUEST)
                 except openai.BadRequestError as exc:
+                    if outer == "copied":
+                        raise RuntimeError(str(exc)) from exc
                     if outer == "wrapped":
                         raise RuntimeError(exc) from exc
                     if outer == "explicit":
@@ -458,7 +460,7 @@ def test_decisions_error(
     for span in spans:
         assert span.status.status_code.name == "ERROR"
         assert "sensitive input" not in span.to_json()
-        if replaced and outer != "wrapped" and span is spans[-1]:
+        if replaced and outer not in {"wrapped", "copied"} and span is spans[-1]:
             assert span.status.description == "different"
         else:
             assert not span.status.description
@@ -466,8 +468,9 @@ def test_decisions_error(
             assert span.attributes["http.response.status_code"] == 400
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_decisions_task_group_error(
-    exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+    wrapped: bool, exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if sys.version_info < (3, 11):
         pytest.skip("TaskGroup requires Python 3.11")
@@ -481,8 +484,17 @@ def test_decisions_task_group_error(
             api_key="test",
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fail)),
         ) as client:
+
+            async def decide() -> None:
+                try:
+                    await client.decisions.create(**_REQUEST)
+                except openai.BadRequestError as exc:
+                    if wrapped:
+                        raise RuntimeError(exc) from None
+                    raise
+
             async with asyncio.TaskGroup() as group:
-                group.create_task(client.decisions.create(**_REQUEST))
+                group.create_task(decide())
 
     with (
         pytest.raises(builtins.ExceptionGroup) as caught,
@@ -490,7 +502,9 @@ def test_decisions_task_group_error(
     ):
         with conversation.start_turn():
             asyncio.run(run())
-    assert isinstance(caught.value.exceptions[0], openai.BadRequestError)
+    assert isinstance(
+        caught.value.exceptions[0], RuntimeError if wrapped else openai.BadRequestError
+    )
     chat, turn = exporter.get_finished_spans()
     assert turn.attributes["error.type"] == "ExceptionGroup"
     assert turn.status.status_code.name == "ERROR"
