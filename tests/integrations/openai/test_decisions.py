@@ -608,30 +608,42 @@ def test_decisions_async_retry_and_cancellation(exporter: InMemorySpanExporter) 
 def test_decisions_ambient_parent_and_redaction(
     exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def redact(value: str) -> str:
+        return value.replace("José García", "redacted")
+
+    monkeypatch.setattr("weave.integrations.openai.decisions.redact_pii_string", redact)
     monkeypatch.setattr(
-        "weave.integrations.openai.decisions.redact_pii_string",
-        lambda s: s.replace("alice@example.com", "redacted"),
+        "weave.utils.pii_redaction.redact_pii",
+        lambda data: json.loads(redact(json.dumps(data, ensure_ascii=False))),
     )
-    monkeypatch.setattr(
-        "weave.integrations.openai.decisions.should_redact_pii", lambda: True
-    )
+    content = [{"type": "input_json", "data": {"name": "José García"}}]
+    question = {"type": "predicate", "name": "José García", "instructions": "Urgent?"}
+    answer = {"type": "predicate", "name": "José García", "probability": 0.9}
+
+    def respond(request: Any) -> Any:
+        return httpx2.Response(200, json={**_RESPONSE, "answers": [answer]})
+
     with (
+        override_settings(redact_pii=True),
         otel_trace.get_tracer("test").start_as_current_span("parent"),
-        _client(_ok) as client,
+        _client(respond) as client,
     ):
-        client.decisions.create(
-            **{
-                **_REQUEST,
-                "questions": [
-                    {"type": "predicate", "instructions": "alice@example.com"}
-                ],
-            }
+        result = client.decisions.create(
+            model=_REQUEST["model"],
+            input=[{"role": "user", "content": content}],
+            questions=[question],
         )
+    assert result.answers[0].name == "José García"
     chat, parent = exporter.get_finished_spans()
     assert chat.parent.span_id == parent.context.span_id
-    assert json.loads(_chat(exporter)["openai.decisions.questions"]) == [
-        {"type": "predicate", "instructions": "redacted"}
+    attrs = _chat(exporter)
+    inputs = json.loads(attrs["gen_ai.input.messages"])[0]["parts"]
+    assert json.loads(inputs[0]["content"]) == {"name": "redacted"}
+    assert json.loads(attrs["openai.decisions.questions"]) == [
+        {**question, "name": "redacted"}
     ]
+    parts = json.loads(attrs["gen_ai.output.messages"])[0]["parts"]
+    assert json.loads(parts[0]["content"]) == [{**answer, "name": "redacted"}]
 
 
 @pytest.mark.parametrize(

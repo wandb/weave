@@ -1,6 +1,6 @@
 /// <reference lib="es2022" />
 
-import {finishUnreadDecisions} from '../genai/provider';
+import {finishPendingDecisions} from '../genai/provider';
 import type {Message} from '../genai/types';
 import state from '../state';
 
@@ -277,18 +277,23 @@ export function decisionOutput(answers: Item[]): Message[] {
 // Do not keep an ignored APIPromise alive just to finish its span.
 const ignored = new FinalizationRegistry<() => void>(end => end());
 
-function waitForReader(promise: object, finish: (body: Item) => void) {
-  if (!state.genAi.unreadDecisions) {
-    state.genAi.unreadDecisions = new Set();
+function waitForReader(finish: (body: Item) => void) {
+  if (!state.genAi.pendingDecisions) {
+    state.genAi.pendingDecisions = new Set();
     // The provider's shutdown hook may belong to an older copy of Weave.
-    process.prependOnceListener('beforeExit', finishUnreadDecisions);
+    process.prependOnceListener('beforeExit', () =>
+      finishPendingDecisions(true)
+    );
   }
-  const pending = state.genAi.unreadDecisions;
+  const pending = state.genAi.pendingDecisions;
+  let unread = false;
   const claim = () => {
     ignored.unregister(end);
     return pending.delete(end);
   };
-  const end = () => {
+  const end = (shutdown = false) => {
+    // Flush leaves in-flight requests alone. Shutdown retires the provider.
+    if (!shutdown && !unread) return;
     if (!claim()) return;
     try {
       finish({});
@@ -297,8 +302,18 @@ function waitForReader(promise: object, finish: (body: Item) => void) {
     }
   };
   pending.add(end);
-  ignored.register(promise, end, end);
-  return claim;
+  return {
+    claim,
+    headers(promise: object) {
+      if (!pending.has(end)) return;
+      unread = true;
+      ignored.register(promise, end, end);
+    },
+    parse() {
+      unread = false;
+      ignored.unregister(end);
+    },
+  };
 }
 
 export function traceDecision(
@@ -317,21 +332,16 @@ export function traceDecision(
     finish({});
     return promise;
   }
-  let claim: (() => boolean) | undefined;
+  const reader = waitForReader(finish);
   let parsed = false;
-  let closed = false;
   const failure = (error: unknown) => {
-    // HTTP errors can reach the raw reader before the parsed reader.
-    // A later parse can also reject after headers were already returned.
-    fail(error, closed);
-    closed = true;
+    fail(error, !reader.claim());
   };
-  // Headers are enough to finish an unread request at flush or shutdown.
   // Only the caller chooses whether to consume the body, even after asResponse().
   promise
     .asResponse()
     .then(() => {
-      if (!parsed) claim = waitForReader(promise, finish);
+      if (!parsed) reader.headers(promise);
     }, failure)
     .catch(() => {
       // An exporter failure must not replace the SDK error.
@@ -342,9 +352,9 @@ export function traceDecision(
     promise[method] = (...args: unknown[]) => {
       if (!parsed) {
         parsed = true;
-        if (claim && !claim()) closed = true;
+        reader.parse();
         then((body: Item) => {
-          if (!closed) finish(body ?? {});
+          if (reader.claim()) finish(body ?? {});
         }, failure).catch(() => {
           // An exporter failure must not replace the SDK result or error.
         });

@@ -1,6 +1,7 @@
 import {SpanStatusCode} from '@opentelemetry/api';
 import OpenAI from 'openai7';
 import {Conversation, flushOTel, runIsolated, Turn} from '../../genai';
+import {shutdownWeaveTracerProvider} from '../../genai/provider';
 import {wrapOpenAI} from '../../integrations/openai';
 import {
   clearGlobalClient,
@@ -113,6 +114,7 @@ for (const mode of [
     const promise = decisionsClient(fetch).create(request, {
       headers: {'x-test': 'present'},
     });
+    if (mode === 'deferred') await flushOTel();
     if (mode === 'deferred' || mode === 'deferred raw')
       await new Promise<void>(resolve => setImmediate(resolve));
     if (mode === 'deferred') expect(pulls).toBe(0);
@@ -447,6 +449,20 @@ for (const setupFails of [false, true]) {
     }
   });
 }
+
+test('Decisions finishes an unread request on shutdown before headers', async () => {
+  const exporter = getExporter();
+  // The in-memory exporter normally discards spans on shutdown.
+  exporter.shutdown = async () => {};
+  const response = Response.json(sample.response);
+  const client = decisionsClient(async () => response);
+  const pending = client.create(sample.request);
+  shutdownWeaveTracerProvider();
+  expect(exporter.getFinishedSpans().length).toBe(2);
+  expect((await pending.asResponse()).bodyUsed).toBe(false);
+  expect(await pending).toEqual(sample.response);
+  expect(exporter.getFinishedSpans().length).toBe(2);
+});
 
 test('Decisions works without tracing initialized', async () => {
   const exporter = getExporter();

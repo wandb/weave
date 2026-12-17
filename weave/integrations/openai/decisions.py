@@ -44,6 +44,14 @@ def _plain(value: Any) -> bool:
     return value is None or type(value) in {str, bool, int, float}
 
 
+def _decisions_json(value: Any) -> str:
+    if should_redact_pii():
+        # Redact the original text before escaping Unicode for the trace server.
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        value = json.loads(redact_pii_string(raw))
+    return json.dumps(value, allow_nan=False)
+
+
 def _questions(value: Any, limit: int) -> str | None:
     if type(value) not in {list, tuple} or not _plain(value):
         return None
@@ -85,9 +93,7 @@ def _questions(value: Any, limit: int) -> str | None:
         if not isinstance(question.get("name", ""), str):
             return None
     # The trace server measures the array after re-encoding with Python's JSON defaults.
-    encoded = json.dumps(value, allow_nan=False)
-    if should_redact_pii():
-        encoded = json.dumps(json.loads(redact_pii_string(encoded)))
+    encoded = _decisions_json(value)
     return encoded if len(encoded) <= min(limit, 262_144) else None
 
 
@@ -126,7 +132,9 @@ def _texts(content: Any, role: str) -> list[str]:
         if role == "assistant" and kind == "refusal":
             text = part["refusal"]
         elif role == "user" and kind == "input_json":
-            text = json.dumps(_redact_input_json(part["data"]), allow_nan=False)
+            text = json.dumps(
+                _redact_input_json(part["data"]), ensure_ascii=False, allow_nan=False
+            )
         elif kind == ("output_text" if role == "assistant" else "input_text"):
             text = part["text"]
         else:
@@ -249,9 +257,7 @@ def output(result: Any, limit: int | None) -> dict[str, str]:
                     },
                 )
             )
-        encoded = json.dumps(answers, allow_nan=False)
-        if should_redact_pii():
-            encoded = json.dumps(json.loads(redact_pii_string(encoded)))
+        encoded = _decisions_json(answers)
         content = _serialize_output_messages(
             [Message(role="assistant", content=encoded)]
         )

@@ -56,8 +56,8 @@ export function getWeaveTracerProvider(): BasicTracerProvider | null {
   return state.genAi.provider?.tracerProvider ?? null;
 }
 
-export function finishUnreadDecisions(): void {
-  state.genAi.unreadDecisions?.forEach(end => end());
+export function finishPendingDecisions(shutdown = false): void {
+  state.genAi.pendingDecisions?.forEach(end => end(shutdown));
 }
 
 /**
@@ -78,7 +78,7 @@ export function shutdownWeaveTracerProvider(): void {
   if (!cached) {
     return;
   }
-  finishUnreadDecisions();
+  finishPendingDecisions(true);
   void cached.tracerProvider.shutdown().catch(() => {
     // Nothing actionable if the old provider fails to drain; we're replacing it.
   });
