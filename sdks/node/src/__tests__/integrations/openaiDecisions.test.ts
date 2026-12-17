@@ -409,11 +409,16 @@ test('Decisions hides content across concurrent calls, retries and cancellation'
   }
 });
 
-for (const setupFails of [false, true]) {
-  test(`Decisions keeps provider messages private ${setupFails ? 'when span setup fails' : 'across nested spans'}`, async () => {
+for (const [mode, message, wrapped] of [
+  ['nested spans', 'invalid', 'request_invalid'],
+  ['setup failure', 'invalid', 'invalid'],
+  ['JSON wrapper', 'invalid\nprivate-input', '"invalid\\nprivate-input"'],
+] as const) {
+  const setupFails = mode === 'setup failure';
+  test(`Decisions keeps provider messages private in ${mode}`, async () => {
     const exporter = getExporter();
     const client = decisionsClient(async () =>
-      Response.json({error: {message: 'invalid'}}, {status: 400})
+      Response.json({error: {message}}, {status: 400})
     );
     await runIsolated(async () => {
       const turn = Turn.create({agentName: 'outer'});
@@ -428,7 +433,7 @@ for (const setupFails of [false, true]) {
       const raw = request.asResponse().catch((error: Error) => {
         expect(error.message).toContain('invalid');
         tool.end({error});
-        sub.end({error: new Error('invalid', {cause: error})});
+        sub.end({error: new Error(wrapped, {cause: error})});
         turn.end({
           error: new Error('cache invalidation failed', {cause: error}),
         });

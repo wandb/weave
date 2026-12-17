@@ -11,6 +11,7 @@ attributes when used as context managers.
 from __future__ import annotations
 
 import builtins
+import json
 import logging
 import re
 import sys
@@ -204,10 +205,14 @@ def _repeats_private_error(error: BaseException, private: BaseException) -> bool
             return True
         text = str(error)
         for msg in messages:
-            if not isinstance(msg, str) or not msg or msg not in text:
+            if type(msg) is not str or not msg:
                 continue
-            # A one-word message like "invalid" can occur inside "invalidation".
-            if not re.fullmatch(r"\w+", msg) or msg in re.findall(r"\w+", text):
+            # Match "invalid" in "request_invalid", but not in "invalidation".
+            if msg in text and (
+                not msg.isalnum() or msg in re.findall(r"[^\W_]+", text)
+            ):
+                return True
+            if repr(msg) in text or json.dumps(msg) in text:
                 return True
         # A TaskGroup can propagate a single failure inside an ExceptionGroup.
         if not (

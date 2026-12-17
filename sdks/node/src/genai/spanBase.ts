@@ -21,10 +21,13 @@ function repeatsPrivateError(error: Error, cause: Error): boolean {
     const message =
       source && Object.getOwnPropertyDescriptor(source, 'message')?.value;
     if (typeof message !== 'string' || !message) return false;
-    // A one-word message like "invalid" can occur inside "invalidation".
-    if (/^[\p{L}\p{N}_]+$/u.test(message))
-      return error.message.split(/[^\p{L}\p{N}_]+/u).includes(message);
-    return error.message.includes(message);
+    // Match "invalid" in "request_invalid", but not in "invalidation".
+    if (/^[\p{L}\p{N}]+$/u.test(message))
+      return error.message.split(/[^\p{L}\p{N}]+/u).includes(message);
+    return (
+      error.message.includes(message) ||
+      error.message.includes(JSON.stringify(message))
+    );
   });
 }
 

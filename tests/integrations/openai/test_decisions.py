@@ -407,7 +407,18 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
 
 @pytest.mark.parametrize(
     "outer",
-    ["tool", "llm", "replacement", "implicit", "explicit", "wrapped", "copied", "body"],
+    [
+        "tool",
+        "llm",
+        "replacement",
+        "implicit",
+        "explicit",
+        "wrapped",
+        "copied",
+        "body",
+        "repr",
+        "json",
+    ],
 )
 @pytest.mark.parametrize("capture", ["true", "false"])
 def test_decisions_error(
@@ -420,10 +431,11 @@ def test_decisions_error(
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
 
     def fail(request: Any) -> Any:
-        return httpx2.Response(400, json={"error": {"message": "invalid"}})
+        detail = "invalid\nprivate-input" if outer in {"repr", "json"} else "invalid"
+        return httpx2.Response(400, json={"error": {"message": detail}})
 
     different = outer in {"replacement", "implicit", "explicit"}
-    replaced = different or outer in {"wrapped", "copied", "body"}
+    replaced = different or outer in {"wrapped", "copied", "body", "repr", "json"}
     expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
@@ -439,9 +451,13 @@ def test_decisions_error(
                 try:
                     client.decisions.create(**_REQUEST)
                 except openai.BadRequestError as exc:
-                    if outer == "body":
+                    if outer in {"body", "repr", "json"}:
                         message = exc.response.json()["error"]["message"]
-                        raise RuntimeError(message) from exc
+                        if outer == "repr":
+                            raise RuntimeError(f"decision failed: {message!r}") from exc
+                        if outer == "json":
+                            raise RuntimeError(json.dumps(message)) from exc
+                        raise RuntimeError(f"request_{message}") from exc
                     if outer == "copied":
                         raise RuntimeError(str(exc)) from ValueError("primary")
                     if outer == "wrapped":
