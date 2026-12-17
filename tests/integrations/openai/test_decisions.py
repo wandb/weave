@@ -437,7 +437,7 @@ def test_decisions_error(
                     client.decisions.create(**_REQUEST)
                 except openai.BadRequestError as exc:
                     if outer == "copied":
-                        raise RuntimeError(str(exc)) from exc
+                        raise RuntimeError(str(exc)) from ValueError("primary")
                     if outer == "wrapped":
                         raise RuntimeError(exc) from exc
                     if outer == "explicit":
@@ -551,10 +551,9 @@ def test_decisions_raw(exporter: InMemorySpanExporter) -> None:
 
     asyncio.run(run())
     assert reads == ["sync", "sync", "async", "async"]
-    assert all(
-        "gen_ai.output.messages" not in span.attributes
-        for span in exporter.get_finished_spans()
-    )
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 8
+    assert all("gen_ai.output.messages" not in span.attributes for span in spans)
 
 
 def test_decisions_async_retry_and_cancellation(exporter: InMemorySpanExporter) -> None:

@@ -46,11 +46,8 @@ type State = {
      * `weave.init()` to a different project must rebuild it. `null` until the
      * first tracer is pulled; reset on a project switch.
      */
-    provider: {
-      tracerProvider: BasicTracerProvider;
-      projectId: string;
-      unreadDecisions: Set<() => void>;
-    } | null;
+    provider: {tracerProvider: BasicTracerProvider; projectId: string} | null;
+    unreadDecisions?: Set<() => void>;
 
     providerRegistered: boolean;
 

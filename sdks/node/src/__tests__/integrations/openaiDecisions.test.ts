@@ -408,7 +408,7 @@ test('Decisions hides content across concurrent calls, retries and cancellation'
 });
 
 for (const setupFails of [false, true]) {
-  test(`Decisions hides only the original error ${setupFails ? 'when span setup fails' : 'across nested spans'}`, async () => {
+  test(`Decisions keeps provider messages private ${setupFails ? 'when span setup fails' : 'across nested spans'}`, async () => {
     const exporter = getExporter();
     const client = decisionsClient(async () =>
       Response.json({error: {message: 'secret'}}, {status: 400})
@@ -426,8 +426,8 @@ for (const setupFails of [false, true]) {
       const raw = request.asResponse().catch((error: Error) => {
         expect(error.message).toContain('secret');
         tool.end({error});
-        sub.end({error});
-        turn.end({error: new Error('different')});
+        sub.end({error: new Error(error.message, {cause: error})});
+        turn.end({error: new Error('different', {cause: error})});
         return error;
       });
       const parsed = request.catch((error: Error) => error);

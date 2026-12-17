@@ -1,7 +1,8 @@
-/// <reference lib="es2021.weakref" />
+/// <reference lib="es2022" />
 
-import {getUnreadDecisions} from '../genai/provider';
+import {finishUnreadDecisions} from '../genai/provider';
 import type {Message} from '../genai/types';
+import state from '../state';
 
 type Item = Record<string, any>;
 
@@ -276,11 +277,13 @@ export function decisionOutput(answers: Item[]): Message[] {
 // Do not keep an ignored APIPromise alive just to finish its span.
 const ignored = new FinalizationRegistry<() => void>(end => end());
 
-function waitForReader(
-  promise: object,
-  pending: Set<() => void>,
-  finish: (body: Item) => void
-) {
+function waitForReader(promise: object, finish: (body: Item) => void) {
+  if (!state.genAi.unreadDecisions) {
+    state.genAi.unreadDecisions = new Set();
+    // The provider's shutdown hook may belong to an older copy of Weave.
+    process.prependOnceListener('beforeExit', finishUnreadDecisions);
+  }
+  const pending = state.genAi.unreadDecisions;
   const claim = () => {
     ignored.unregister(end);
     return pending.delete(end);
@@ -314,7 +317,6 @@ export function traceDecision(
     finish({});
     return promise;
   }
-  const pending = getUnreadDecisions();
   let claim: (() => boolean) | undefined;
   let parsed = false;
   let closed = false;
@@ -329,7 +331,7 @@ export function traceDecision(
   promise
     .asResponse()
     .then(() => {
-      if (!parsed && pending) claim = waitForReader(promise, pending, finish);
+      if (!parsed) claim = waitForReader(promise, finish);
     }, failure)
     .catch(() => {
       // An exporter failure must not replace the SDK error.

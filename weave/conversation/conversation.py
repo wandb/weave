@@ -186,7 +186,7 @@ def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
             pending.extend(current.exceptions)
         if current.__cause__ is not None:
             pending.append(current.__cause__)
-        elif current.__context__ is not None:
+        if current.__context__ is not None:
             pending.append(current.__context__)
     return found
 

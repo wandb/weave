@@ -1,4 +1,4 @@
-import {getUnreadDecisions, getWeaveTracerProvider} from './provider';
+import {finishUnreadDecisions, getWeaveTracerProvider} from './provider';
 
 /**
  * Force-flush any GenAI spans buffered by the active span processor.
@@ -17,6 +17,6 @@ export async function flushOTel(): Promise<void> {
   if (!provider) {
     return;
   }
-  getUnreadDecisions()?.forEach(end => end());
+  finishUnreadDecisions();
   await provider.forceFlush();
 }

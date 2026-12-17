@@ -140,12 +140,32 @@ export abstract class SpanBase {
       ATTR_ERROR_TYPE,
       error.name || error.constructor?.name || 'Error'
     );
-    if (privateErrors.get(error) === this.span.spanContext().traceId) {
-      const status = Object.getOwnPropertyDescriptor(error, 'status')?.value;
-      if (typeof status === 'number')
-        this.span.setAttribute('http.response.status_code', status);
-      this.span.setStatus({code: SpanStatusCode.ERROR});
-      return;
+    const seen = new Set<Error>();
+    let cause: unknown = error;
+    while (cause instanceof Error && !seen.has(cause)) {
+      if (privateErrors.get(cause) === this.span.spanContext().traceId) {
+        const message = Object.getOwnPropertyDescriptor(
+          cause,
+          'message'
+        )?.value;
+        if (
+          cause === error ||
+          (typeof message === 'string' &&
+            message &&
+            error.message.includes(message))
+        ) {
+          const status = Object.getOwnPropertyDescriptor(
+            cause,
+            'status'
+          )?.value;
+          if (typeof status === 'number')
+            this.span.setAttribute('http.response.status_code', status);
+          this.span.setStatus({code: SpanStatusCode.ERROR});
+          return;
+        }
+      }
+      seen.add(cause);
+      cause = Object.getOwnPropertyDescriptor(cause, 'cause')?.value;
     }
     this.span.setStatus({
       code: SpanStatusCode.ERROR,
