@@ -76,18 +76,29 @@ for (const mode of [
 ]) {
   test(`Decisions preserves ${mode} and records one model span`, async () => {
     const exporter = getExporter();
+    let chunks = 0;
     const bodies: unknown[] = [];
     const fetch = async (_url: unknown, options?: RequestInit) => {
       if (bodies.length === 1)
         expect(new Headers(options?.headers).get('x-test')).toBe('present');
       bodies.push(JSON.parse(String(options?.body)));
-      if (mode === 'deferred') {
-        return new Response(
-          ' '.repeat(262144) + JSON.stringify(sample.response),
-          {
-            headers: {'content-type': 'application/json'},
-          }
-        );
+      if (mode === 'deferred' && bodies.length === 2) {
+        const padding = new Uint8Array(64 * 1024).fill(32);
+        const stream = new ReadableStream({
+          pull(controller) {
+            if (++chunks <= 32) {
+              controller.enqueue(padding);
+            } else {
+              controller.enqueue(
+                new TextEncoder().encode(JSON.stringify(sample.response))
+              );
+              controller.close();
+            }
+          },
+        });
+        return new Response(stream, {
+          headers: {'content-type': 'application/json'},
+        });
       }
       return Response.json(sample.response, {
         headers: {'x-request-id': 'test-id'},
@@ -104,6 +115,7 @@ for (const mode of [
     });
     if (mode === 'deferred' || mode === 'deferred raw')
       await new Promise<void>(resolve => setImmediate(resolve));
+    if (mode === 'deferred') expect(chunks).toBeLessThan(32);
     if (mode === 'await' || mode === 'deferred') {
       const result = await promise;
       expect(await promise).toBe(result);

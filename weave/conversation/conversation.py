@@ -324,7 +324,7 @@ class _SpanBase(BaseModel):
                 error_type = f"{error_class.__module__}.{error_type}"
             span.set_attribute("error.type", error_type)
             for private, attributes in self._error_scope:
-                if error is private:
+                if error is private or any(arg is private for arg in error.args):
                     span.set_status(StatusCode.ERROR)
                     span.set_attributes(attributes)
                     return self

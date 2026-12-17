@@ -291,6 +291,7 @@ export function traceDecision(
   const then = promise.then.bind(promise);
   let mode: 'raw' | 'parsed' | undefined;
   let closed = false;
+  let idle: ReturnType<typeof setTimeout> | undefined;
   let copy: ReadableStreamDefaultReader<Uint8Array> | undefined;
   // A caller may read a completed response later or ignore it altogether.
   // Capture a copy only while no reader is selected. Stop on raw cancellation.
@@ -298,11 +299,22 @@ export function traceDecision(
     copy = response.clone().body?.getReader();
     if (!copy) return {};
     const decoder = new TextDecoder();
+    let bytes = 0;
     let text = '';
     for (;;) {
       const {done, value} = await copy.read();
       if (mode) return {};
       if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.byteLength;
+      if (bytes >= 1024 * 1024) {
+        // Stop buffering. A late reader supplies the result. Close an
+        // abandoned request without output after 30 seconds.
+        copy.cancel().catch(() => {});
+        return new Promise<Item>(resolve => {
+          idle = setTimeout(() => resolve({}), 30_000);
+          idle.unref();
+        });
+      }
       text += decoder.decode(value, {stream: true});
     }
   };
@@ -346,6 +358,7 @@ export function traceDecision(
       const read = raw ? 'raw' : 'parsed';
       if (mode !== 'parsed' && mode !== read) {
         mode = read;
+        clearTimeout(idle);
         copy?.cancel().catch(() => {});
         observe(read, raw);
       }

@@ -405,7 +405,7 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
 
 
 @pytest.mark.parametrize(
-    "outer", ["tool", "llm", "replacement", "implicit", "explicit"]
+    "outer", ["tool", "llm", "replacement", "implicit", "explicit", "wrapped"]
 )
 @pytest.mark.parametrize("capture", ["true", "false"])
 def test_decisions_error(
@@ -420,7 +420,7 @@ def test_decisions_error(
     def fail(request: Any) -> Any:
         return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
 
-    replaced = outer in {"replacement", "implicit", "explicit"}
+    replaced = outer in {"replacement", "implicit", "explicit", "wrapped"}
     expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
@@ -436,6 +436,8 @@ def test_decisions_error(
                 try:
                     client.decisions.create(**_REQUEST)
                 except openai.BadRequestError as exc:
+                    if outer == "wrapped":
+                        raise RuntimeError(exc) from exc
                     if outer == "explicit":
                         raise RuntimeError("different") from exc
                     if outer == "implicit":
@@ -456,7 +458,7 @@ def test_decisions_error(
     for span in spans:
         assert span.status.status_code.name == "ERROR"
         assert "sensitive input" not in span.to_json()
-        if replaced and span is spans[-1]:
+        if replaced and outer != "wrapped" and span is spans[-1]:
             assert span.status.description == "different"
         else:
             assert not span.status.description
