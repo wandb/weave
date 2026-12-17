@@ -160,7 +160,13 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
                     "data": {
                         "type": "input_image",
                         "label": False,
-                        "nested": [{"api_key": "secret"}],
+                        "nested": [
+                            {
+                                "api_key": "secret",
+                                "apiKey": "secret",
+                                "x-api-key": "secret",
+                            }
+                        ],
                     },
                 },
                 {"type": "input_image", "image_url": "secret"},
@@ -255,7 +261,9 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
     assert json.loads(user["parts"][0]["content"]) == {
         "type": "input_image",
         "label": False,
-        "nested": [{"api_key": "REDACTED"}],
+        "nested": [
+            {"api_key": "REDACTED", "apiKey": "REDACTED", "x-api-key": "REDACTED"}
+        ],
     }
     assert [p["content"] for p in assistant["parts"]] == ["no", "next"]
     assert call["parts"][0]["id"] == result["parts"][0]["id"] == "a"

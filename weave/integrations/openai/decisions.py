@@ -14,12 +14,12 @@ from weave.conversation.conversation_otel import (
     _serialize_system_instructions,
 )
 from weave.trace.settings import should_redact_pii
-from weave.trace.weave_client import redact_sensitive_keys
 from weave.utils.pii_redaction import (
     redact_messages,
     redact_pii_string,
     redact_system_instructions,
 )
+from weave.utils.sanitize import REDACTED_VALUE, should_redact
 
 OPERATION = "openai.decisions.create"
 QUESTIONS = "openai.decisions.questions"
@@ -91,6 +91,25 @@ def _questions(value: Any, limit: int) -> str | None:
     return encoded if len(encoded) <= min(limit, 262_144) else None
 
 
+def _redact_input_json(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [_redact_input_json(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            name = key.lower().replace("-", "").replace("_", "")
+            if (
+                should_redact(key)
+                or name in {"authheaders", "authorization"}
+                or name.endswith("apikey")
+            ):
+                result[key] = REDACTED_VALUE
+            else:
+                result[key] = _redact_input_json(item)
+        return result
+    return value
+
+
 def _texts(content: Any, role: str) -> list[str]:
     if isinstance(content, str):
         return [content]
@@ -100,7 +119,7 @@ def _texts(content: Any, role: str) -> list[str]:
         if role == "assistant" and kind == "refusal":
             text = part["refusal"]
         elif role == "user" and kind == "input_json":
-            text = json.dumps(redact_sensitive_keys(part["data"]), allow_nan=False)
+            text = json.dumps(_redact_input_json(part["data"]), allow_nan=False)
         elif kind == ("output_text" if role == "assistant" else "input_text"):
             text = part["text"]
         else:

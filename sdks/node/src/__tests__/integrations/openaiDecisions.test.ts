@@ -66,7 +66,13 @@ function decisionsClient(fetch: typeof globalThis.fetch, retries = 0) {
   return wrapOpenAI(wrapOpenAI(client)).decisions;
 }
 
-for (const mode of ['await', 'withResponse', 'asResponse', 'both']) {
+for (const mode of [
+  'await',
+  'deferred',
+  'withResponse',
+  'asResponse',
+  'both',
+]) {
   test(`Decisions preserves ${mode} and records one model span`, async () => {
     const exporter = getExporter();
     const bodies: unknown[] = [];
@@ -87,7 +93,9 @@ for (const mode of ['await', 'withResponse', 'asResponse', 'both']) {
     const promise = decisionsClient(fetch).create(request, {
       headers: {'x-test': 'present'},
     });
-    if (mode === 'await') {
+    if (mode === 'await' || mode === 'deferred') {
+      if (mode === 'deferred')
+        await new Promise<void>(resolve => setImmediate(resolve));
       const result = await promise;
       expect(await promise).toBe(result);
       expect(result).toEqual(baseline);
@@ -143,7 +151,17 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
     {
       role: 'user',
       content: [
-        {type: 'input_json', data: {type: 'input_image', enabled: false}},
+        {
+          type: 'input_json',
+          data: {
+            type: 'input_image',
+            enabled: false,
+            nested: [
+              {api_key: 'secret', apiKey: 'secret', 'x-api-key': 'secret'},
+            ],
+          },
+        },
+        {type: 'input_text', text: 'classify this'},
         {type: 'input_image', image_url: 'secret'},
       ],
     },
@@ -236,7 +254,11 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
   expect(JSON.parse(user.parts[0].content)).toEqual({
     type: 'input_image',
     enabled: false,
+    nested: [
+      {api_key: 'REDACTED', apiKey: 'REDACTED', 'x-api-key': 'REDACTED'},
+    ],
   });
+  expect(user.parts[1].content).toBe('classify this');
   expect(assistant.parts.map((p: {content: string}) => p.content)).toEqual([
     'no',
     'next',
@@ -416,16 +438,15 @@ for (const mode of ['await', 'withResponse', 'after headers']) {
       turn.end({error});
       const later = Turn.create({agentName: 'later'});
       later.end({error});
+      expect(exporter.getFinishedSpans()[3].status.message).toBe(error.message);
     });
     const spans = exporter.getFinishedSpans();
     expect(spans).toHaveLength(4);
-    expect(spans[3].status.message).toContain('secret');
     for (const span of spans.slice(mode === 'after headers' ? 1 : 0, 3)) {
       expect(span.status.code).toBe(SpanStatusCode.ERROR);
       expect(span.attributes['error.type']).toBe('SyntaxError');
-      expect(JSON.stringify([span.status, span.events])).not.toContain(
-        'secret'
-      );
+      expect(span.status.message).toBeFalsy();
+      expect(span.events).toHaveLength(0);
     }
   });
 }
@@ -438,7 +459,9 @@ test('Decisions asResponse returns headers before the body is ready', async () =
         headers: {'content-type': 'application/json'},
       })
   );
-  const response = await client.create(sample.request).asResponse();
+  const promise = client.create(sample.request);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const response = await promise.asResponse();
   expect(response.bodyUsed).toBe(false);
   expect(exporter.getFinishedSpans()).toHaveLength(2);
   await response.body?.cancel();
@@ -509,25 +532,5 @@ test('Decisions inherits the user when a conversation has no turn', async () => 
   for (const span of spans) {
     expect(span.attributes['user.id']).toBe('user-123');
     expect(span.attributes['user.email']).toBe('ada@example.com');
-  }
-});
-
-test('Decisions leaves credentials in JSON input off spans', async () => {
-  const exporter = getExporter();
-  const client = decisionsClient(async (_, options) => {
-    expect(String(options?.body)).toContain('secret');
-    return Response.json(sample.response);
-  });
-  await client.create({
-    ...sample.request,
-    input: [
-      {
-        role: 'user',
-        content: [{type: 'input_json', data: {nested: [{api_key: 'secret'}]}}],
-      },
-    ],
-  });
-  for (const span of exporter.getFinishedSpans()) {
-    expect(JSON.stringify(span.attributes)).not.toContain('secret');
   }
 });

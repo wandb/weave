@@ -33,9 +33,6 @@ function plain(value: unknown): boolean {
       ([key, descriptor]) =>
         (descriptor.enumerable || (Array.isArray(value) && key === 'length')) &&
         'value' in descriptor &&
-        !['api_key', 'auth_headers', 'authorization'].includes(
-          key.toLowerCase()
-        ) &&
         plain(descriptor.value)
     )
   );
@@ -103,7 +100,15 @@ function texts(value: string | Item[], role: string): string[] {
   if (typeof value === 'string') return [value];
   return value.flatMap(part => {
     if (role === 'user' && part.type === 'input_json') {
-      return [JSON.stringify(part.data)];
+      return [
+        JSON.stringify(part.data, (key, value) => {
+          const name = key.toLowerCase().replace(/[-_]/g, '');
+          return name.endsWith('apikey') ||
+            ['authheaders', 'authorization'].includes(name)
+            ? 'REDACTED'
+            : value;
+        }),
+      ];
     }
     if (role === 'assistant' && part.type === 'refusal') {
       return typeof part.refusal === 'string' ? [part.refusal] : [];
@@ -278,33 +283,74 @@ export function traceDecision(
     return promise;
   }
   const then = promise.then.bind(promise);
-  let parsing = false;
+  let mode: 'raw' | 'parsed' | undefined;
   let closed = false;
-  const observe = (raw?: Promise<Response>) => {
-    const success = (body: Item) => {
-      if (closed || (raw && parsing)) return;
-      closed = true;
-      finish(raw ? {} : (body ?? {}));
-    };
+  let copy: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const stopCopy = () => copy?.cancel().catch(() => {});
+  // The request may be ignored or awaited later. Bound the extra read and
+  // release it as soon as the caller takes over, including on raw cancellation.
+  const readCopy = async (response: Response) => {
+    copy = response.clone().body?.getReader();
+    if (!copy) return {};
+    const decoder = new TextDecoder();
+    let text = '';
+    let bytes = 0;
+    for (;;) {
+      const {done, value} = await copy.read();
+      if (mode) return {};
+      if (done) return JSON.parse(text + decoder.decode());
+      bytes += value.length;
+      if (bytes > 262144) {
+        stopCopy();
+        return {};
+      }
+      text += decoder.decode(value, {stream: true});
+    }
+  };
+  const observe = (read: typeof mode, raw?: Promise<Response>) => {
     const failure = (error: unknown) => {
+      if (read !== mode) return;
       // A later parse can reject after the caller already got headers.
       fail(error, closed);
       closed = true;
+    };
+    const success = async (body: Item) => {
+      if (closed || read !== mode) return;
+      if (!read) {
+        try {
+          body = await readCopy(body as Response);
+        } catch (error) {
+          failure(error);
+          return;
+        }
+        if (mode) return;
+      }
+      closed = true;
+      finish(read === 'raw' ? {} : (body ?? {}));
     };
     const observed = raw ? raw.then(success, failure) : then(success, failure);
     observed.catch(() => {
       // An exporter failure must not replace the SDK result or error.
     });
   };
-  observe(promise.asResponse());
-  for (const method of ['then', 'catch', 'finally', 'withResponse']) {
+  observe(undefined, promise.asResponse());
+  for (const method of [
+    'then',
+    'catch',
+    'finally',
+    'withResponse',
+    'asResponse',
+  ]) {
     const original = promise[method].bind(promise);
     promise[method] = (...args: unknown[]) => {
-      if (!parsing) {
-        parsing = true;
-        observe();
+      const raw = method === 'asResponse' ? original(...args) : undefined;
+      const read = raw ? 'raw' : 'parsed';
+      if (mode !== 'parsed' && mode !== read) {
+        mode = read;
+        stopCopy();
+        observe(read, raw);
       }
-      return original(...args);
+      return raw ?? original(...args);
     };
   }
   return promise;
