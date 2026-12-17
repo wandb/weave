@@ -21,13 +21,24 @@ function repeatsPrivateError(error: Error, cause: Error): boolean {
     const message =
       source && Object.getOwnPropertyDescriptor(source, 'message')?.value;
     if (typeof message !== 'string' || !message) return false;
-    // Match "invalid" in "request_invalid", but not in "invalidation".
-    if (/^[\p{L}\p{N}]+$/u.test(message))
-      return error.message.split(/[^\p{L}\p{N}]+/u).includes(message);
-    return (
-      error.message.includes(message) ||
-      error.message.includes(JSON.stringify(message))
-    );
+    // "invalid age" can be part of "invalid agent configuration".
+    const text = error.message;
+    const startsWord = /^[\p{L}\p{N}]/u;
+    const endsWord = /[\p{L}\p{N}]$/u;
+    for (
+      let i = text.indexOf(message);
+      i !== -1;
+      i = text.indexOf(message, i + 1)
+    ) {
+      if (startsWord.test(message) && endsWord.test(text.slice(0, i))) continue;
+      if (
+        endsWord.test(message) &&
+        startsWord.test(text.slice(i + message.length))
+      )
+        continue;
+      return true;
+    }
+    return text.includes(JSON.stringify(message));
   });
 }
 

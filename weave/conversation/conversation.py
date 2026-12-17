@@ -13,7 +13,6 @@ from __future__ import annotations
 import builtins
 import json
 import logging
-import re
 import sys
 import traceback
 import types
@@ -207,11 +206,19 @@ def _repeats_private_error(error: BaseException, private: BaseException) -> bool
         for msg in messages:
             if type(msg) is not str or not msg:
                 continue
-            # Match "invalid" in "request_invalid", but not in "invalidation".
-            if msg in text and (
-                not msg.isalnum() or msg in re.findall(r"[^\W_]+", text)
-            ):
-                return True
+            # "invalid age" can be part of "invalid agent configuration".
+            start = text.find(msg)
+            while start != -1:
+                end = start + len(msg)
+                joins_left = (
+                    start > 0 and msg[0].isalnum() and text[start - 1].isalnum()
+                )
+                joins_right = (
+                    end < len(text) and msg[-1].isalnum() and text[end].isalnum()
+                )
+                if not (joins_left or joins_right):
+                    return True
+                start = text.find(msg, start + 1)
             if (
                 repr(msg) in text
                 or json.dumps(msg) in text

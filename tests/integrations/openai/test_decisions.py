@@ -419,6 +419,8 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
         "repr",
         "json",
         "json_utf8",
+        "phrase",
+        "later",
     ],
 )
 @pytest.mark.parametrize("capture", ["true", "false"])
@@ -431,14 +433,19 @@ def test_decisions_error(
 ) -> None:
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
 
+    unrelated = (
+        "separate limiter failed" if outer == "phrase" else "cache invalidation failed"
+    )
     quoted = outer in {"repr", "json", "json_utf8"}
 
     def fail(request: Any) -> Any:
         detail = "invalid\nprivé" if quoted else "invalid"
+        if outer in {"phrase", "later"}:
+            detail = "rate limit"
         return httpx2.Response(400, json={"error": {"message": detail}})
 
-    different = outer in {"replacement", "implicit", "explicit"}
-    replaced = different or quoted or outer in {"wrapped", "copied", "body"}
+    different = outer in {"replacement", "implicit", "explicit", "phrase"}
+    replaced = different or quoted or outer in {"wrapped", "copied", "body", "later"}
     expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
@@ -466,11 +473,15 @@ def test_decisions_error(
                         raise RuntimeError(str(exc)) from ValueError("primary")
                     if outer == "wrapped":
                         raise RuntimeError(exc) from exc
-                    if outer == "explicit":
-                        raise RuntimeError("cache invalidation failed") from exc
+                    if outer == "later":
+                        raise RuntimeError(
+                            "separate limiter failed: rate limit"
+                        ) from exc
+                    if outer in {"explicit", "phrase"}:
+                        raise RuntimeError(unrelated) from exc
                     if outer == "implicit":
-                        raise RuntimeError("cache invalidation failed")  # noqa: B904
-                    raise RuntimeError("cache invalidation failed") from None
+                        raise RuntimeError(unrelated)  # noqa: B904
+                    raise RuntimeError(unrelated) from None
             else:
                 with (
                     turn.start_subagent(name="sub") as sub,
@@ -485,9 +496,9 @@ def test_decisions_error(
     assert len(spans) == (2 if replaced else 3 if outer == "llm" else 4)
     for span in spans:
         assert span.status.status_code.name == "ERROR"
-        assert not re.search(r"\binvalid\b", span.to_json())
+        assert not re.search(r"\b(invalid|rate limit)\b", span.to_json())
         if different and span is spans[-1]:
-            assert span.status.description == "cache invalidation failed"
+            assert span.status.description == unrelated
             assert "http.response.status_code" not in span.attributes
         else:
             assert not span.status.description

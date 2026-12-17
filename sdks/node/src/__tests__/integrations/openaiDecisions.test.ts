@@ -411,10 +411,13 @@ test('Decisions hides content across concurrent calls, retries and cancellation'
 
 for (const [mode, message, wrapped] of [
   ['nested spans', 'invalid', 'request_invalid'],
+  ['phrase', 'rate limit', 'separate limiter failed: rate limit'],
   ['setup failure', 'invalid', 'invalid'],
   ['JSON wrapper', 'invalid\nprivate-input', '"invalid\\nprivate-input"'],
 ] as const) {
   const setupFails = mode === 'setup failure';
+  const unrelated =
+    mode === 'phrase' ? 'separate limiter failed' : 'cache invalidation failed';
   test(`Decisions keeps provider messages private in ${mode}`, async () => {
     const exporter = getExporter();
     const client = decisionsClient(async () =>
@@ -431,11 +434,11 @@ for (const [mode, message, wrapped] of [
       }
       const request = client.create(sample.request);
       const raw = request.asResponse().catch((error: Error) => {
-        expect(error.message).toContain('invalid');
+        expect(error.message).toContain(message);
         tool.end({error});
         sub.end({error: new Error(wrapped, {cause: error})});
         turn.end({
-          error: new Error('cache invalidation failed', {cause: error}),
+          error: new Error(unrelated, {cause: error}),
         });
         return error;
       });
@@ -449,9 +452,9 @@ for (const [mode, message, wrapped] of [
       expect(span.attributes['error.type']).toBeTruthy();
       expect(
         JSON.stringify([span.status, span.events, span.attributes])
-      ).not.toMatch(/\binvalid\b/);
+      ).not.toMatch(/\b(invalid|rate limit)\b/);
       if (span.name === 'invoke_agent outer') {
-        expect(span.status.message).toBe('cache invalidation failed');
+        expect(span.status.message).toBe(unrelated);
         expect(span.attributes['http.response.status_code']).toBeUndefined();
       } else expect(span.attributes['http.response.status_code']).toBe(400);
     }
