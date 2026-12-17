@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import builtins
 import logging
+import re
 import sys
 import traceback
 import types
@@ -202,8 +203,12 @@ def _repeats_private_error(error: BaseException, private: BaseException) -> bool
         if error is private or any(arg is private for arg in error.args):
             return True
         text = str(error)
-        if any(isinstance(msg, str) and msg and msg in text for msg in messages):
-            return True
+        for msg in messages:
+            if not isinstance(msg, str) or not msg or msg not in text:
+                continue
+            # A one-word message like "invalid" can occur inside "invalidation".
+            if not re.fullmatch(r"\w+", msg) or msg in re.findall(r"\w+", text):
+                return True
         # A TaskGroup can propagate a single failure inside an ExceptionGroup.
         if not (
             sys.version_info >= (3, 11)

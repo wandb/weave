@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import json
+import re
 import sys
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -419,7 +420,7 @@ def test_decisions_error(
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
 
     def fail(request: Any) -> Any:
-        return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
+        return httpx2.Response(400, json={"error": {"message": "invalid"}})
 
     different = outer in {"replacement", "implicit", "explicit"}
     replaced = different or outer in {"wrapped", "copied", "body"}
@@ -446,10 +447,10 @@ def test_decisions_error(
                     if outer == "wrapped":
                         raise RuntimeError(exc) from exc
                     if outer == "explicit":
-                        raise RuntimeError("different") from exc
+                        raise RuntimeError("cache invalidation failed") from exc
                     if outer == "implicit":
-                        raise RuntimeError("different")  # noqa: B904
-                    raise RuntimeError("different") from None
+                        raise RuntimeError("cache invalidation failed")  # noqa: B904
+                    raise RuntimeError("cache invalidation failed") from None
             else:
                 with (
                     turn.start_subagent(name="sub") as sub,
@@ -459,14 +460,15 @@ def test_decisions_error(
 
     with pytest.raises(expected):
         decide()
-    assert "sensitive input" not in caplog.text
+    assert "invalid" not in caplog.text
     spans = exporter.get_finished_spans()
     assert len(spans) == (2 if replaced else 3 if outer == "llm" else 4)
     for span in spans:
         assert span.status.status_code.name == "ERROR"
-        assert "sensitive input" not in span.to_json()
+        assert not re.search(r"\binvalid\b", span.to_json())
         if different and span is spans[-1]:
-            assert span.status.description == "different"
+            assert span.status.description == "cache invalidation failed"
+            assert "http.response.status_code" not in span.attributes
         else:
             assert not span.status.description
             assert not span.events

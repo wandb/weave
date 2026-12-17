@@ -413,7 +413,7 @@ for (const setupFails of [false, true]) {
   test(`Decisions keeps provider messages private ${setupFails ? 'when span setup fails' : 'across nested spans'}`, async () => {
     const exporter = getExporter();
     const client = decisionsClient(async () =>
-      Response.json({error: {message: 'secret'}}, {status: 400})
+      Response.json({error: {message: 'invalid'}}, {status: 400})
     );
     await runIsolated(async () => {
       const turn = Turn.create({agentName: 'outer'});
@@ -426,10 +426,12 @@ for (const setupFails of [false, true]) {
       }
       const request = client.create(sample.request);
       const raw = request.asResponse().catch((error: Error) => {
-        expect(error.message).toContain('secret');
+        expect(error.message).toContain('invalid');
         tool.end({error});
-        sub.end({error: new Error('secret', {cause: error})});
-        turn.end({error: new Error('different', {cause: error})});
+        sub.end({error: new Error('invalid', {cause: error})});
+        turn.end({
+          error: new Error('cache invalidation failed', {cause: error}),
+        });
         return error;
       });
       const parsed = request.catch((error: Error) => error);
@@ -442,10 +444,11 @@ for (const setupFails of [false, true]) {
       expect(span.attributes['error.type']).toBeTruthy();
       expect(
         JSON.stringify([span.status, span.events, span.attributes])
-      ).not.toContain('secret');
-      if (span.name === 'invoke_agent outer')
-        expect(span.status.message).toBe('different');
-      else expect(span.attributes['http.response.status_code']).toBe(400);
+      ).not.toMatch(/\binvalid\b/);
+      if (span.name === 'invoke_agent outer') {
+        expect(span.status.message).toBe('cache invalidation failed');
+        expect(span.attributes['http.response.status_code']).toBeUndefined();
+      } else expect(span.attributes['http.response.status_code']).toBe(400);
     }
   });
 }

@@ -20,11 +20,11 @@ function repeatsPrivateError(error: Error, cause: Error): boolean {
   return [cause, body].some(source => {
     const message =
       source && Object.getOwnPropertyDescriptor(source, 'message')?.value;
-    return (
-      typeof message === 'string' &&
-      message.length > 0 &&
-      error.message.includes(message)
-    );
+    if (typeof message !== 'string' || !message) return false;
+    // A one-word message like "invalid" can occur inside "invalidation".
+    if (/^[\p{L}\p{N}_]+$/u.test(message))
+      return error.message.split(/[^\p{L}\p{N}_]+/u).includes(message);
+    return error.message.includes(message);
   });
 }
 
