@@ -14,6 +14,7 @@ from weave.conversation.conversation_otel import (
     _serialize_system_instructions,
 )
 from weave.trace.settings import should_redact_pii
+from weave.trace.weave_client import redact_sensitive_keys
 from weave.utils.pii_redaction import (
     redact_messages,
     redact_pii_string,
@@ -67,7 +68,12 @@ def _questions(value: Any, limit: int) -> str | None:
             )
         ):
             return None
-        for key, field in (("choices", "value"), ("levels", "label")):
+        for kind, key, field in (
+            ("choice", "choices", "value"),
+            ("score", "levels", "label"),
+        ):
+            if (key in question) != (question["type"] == kind):
+                return None
             for item in question.get(key, []):
                 if not isinstance(item, dict) or item.keys() - {field, "description"}:
                     return None
@@ -94,7 +100,7 @@ def _texts(content: Any, role: str) -> list[str]:
         if role == "assistant" and kind == "refusal":
             text = part["refusal"]
         elif role == "user" and kind == "input_json":
-            text = json.dumps(part["data"], allow_nan=False)
+            text = json.dumps(redact_sensitive_keys(part["data"]), allow_nan=False)
         elif kind == ("output_text" if role == "assistant" else "input_text"):
             text = part["text"]
         else:
@@ -195,22 +201,28 @@ def input_attributes(body: dict[str, Any], limit: int | None) -> dict[str, str]:
 def output(result: Any, limit: int | None) -> dict[str, str]:
     """Keep one entry per answer, including unnamed refusals."""
     try:
-        answers = [
-            answer.model_dump(
-                exclude_unset=True,
-                warnings="error",
-                include={
-                    "type": True,
-                    "name": True,
-                    "choice": True,
-                    "score": True,
-                    "confidence": True,
-                    "probability": True,
-                    "probabilities": {"__all__": {"value", "label", "probability"}},
-                },
+        answers = []
+        for answer in result.answers:
+            # The client retains undeclared fields, including fields of other variants.
+            if answer.model_extra or any(
+                p.model_extra for p in getattr(answer, "probabilities", ())
+            ):
+                return {}
+            answers.append(
+                answer.model_dump(
+                    exclude_unset=True,
+                    warnings="error",
+                    include={
+                        "type": True,
+                        "name": True,
+                        "choice": True,
+                        "score": True,
+                        "confidence": True,
+                        "probability": True,
+                        "probabilities": {"__all__": {"value", "label", "probability"}},
+                    },
+                )
             )
-            for answer in result.answers
-        ]
         encoded = json.dumps(answers, allow_nan=False)
         if should_redact_pii():
             encoded = json.dumps(json.loads(redact_pii_string(encoded)))

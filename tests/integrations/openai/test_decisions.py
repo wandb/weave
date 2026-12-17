@@ -155,7 +155,14 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
         {
             "role": "user",
             "content": [
-                {"type": "input_json", "data": {"type": "input_image", "label": False}},
+                {
+                    "type": "input_json",
+                    "data": {
+                        "type": "input_image",
+                        "label": False,
+                        "nested": [{"api_key": "secret"}],
+                    },
+                },
                 {"type": "input_image", "image_url": "secret"},
             ],
         },
@@ -245,7 +252,11 @@ def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
     user, assistant, call, result, custom, output = json.loads(
         attrs["gen_ai.input.messages"]
     )
-    assert json.loads(user["parts"][0]["content"]) == history[1]["content"][0]["data"]
+    assert json.loads(user["parts"][0]["content"]) == {
+        "type": "input_image",
+        "label": False,
+        "nested": [{"api_key": "REDACTED"}],
+    }
     assert [p["content"] for p in assistant["parts"]] == ["no", "next"]
     assert call["parts"][0]["id"] == result["parts"][0]["id"] == "a"
     assert custom["parts"][0]["id"] == output["parts"][0]["id"] == "b"
@@ -310,7 +321,16 @@ def test_decisions_question_limit(exporter: InMemorySpanExporter, extra: int) ->
 
 @pytest.mark.parametrize(
     "field",
-    ["questions", "choices", "levels", "instructions", "input", "content", "image"],
+    [
+        "questions",
+        "choices",
+        "levels",
+        "instructions",
+        "input",
+        "content",
+        "image",
+        "extra",
+    ],
 )
 def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) -> None:
     body = json.loads(json.dumps(_REQUEST))
@@ -327,6 +347,8 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
                 "instructions": "Score",
             }
         )
+    elif field == "extra":
+        questions[0]["choices"] = [{"value": "secret"}]
     elif field in {"instructions", "image"}:
         questions[0]["instructions"] = (
             iter([{"type": "input_text", "text": "test"}])
@@ -573,11 +595,17 @@ def test_decisions_ambient_parent_and_redaction(
     ]
 
 
-def test_decisions_invalid_answer_omits_array(exporter: InMemorySpanExporter) -> None:
-    answers = [
-        *_RESPONSE["answers"],
+@pytest.mark.parametrize(
+    "invalid",
+    [
         {"type": "choice", "choice": {"image_url": "secret"}},
-    ]
+        {"type": "refusal", "name": None, "choice": {"image_url": "secret"}},
+    ],
+)
+def test_decisions_invalid_answer_omits_array(
+    exporter: InMemorySpanExporter, invalid: dict[str, Any]
+) -> None:
+    answers = [*_RESPONSE["answers"], invalid]
     with _client(
         lambda _: httpx2.Response(200, json={**_RESPONSE, "answers": answers})
     ) as client:

@@ -1,6 +1,6 @@
 import {SpanStatusCode} from '@opentelemetry/api';
 import OpenAI from 'openai7';
-import {runIsolated, Turn} from '../../genai';
+import {Conversation, runIsolated, Turn} from '../../genai';
 import {wrapOpenAI} from '../../integrations/openai';
 import {
   clearGlobalClient,
@@ -464,4 +464,70 @@ test('Decisions skips hidden overrides and malformed answers', async () => {
   const attrs = exporter.getFinishedSpans().map(span => span.attributes);
   expect(JSON.stringify(attrs)).not.toContain('secret');
   expect(attrs[0]['gen_ai.output.messages']).toBeUndefined();
+});
+
+test('Decisions finishes a request even when the caller ignores the response', async () => {
+  const exporter = getExporter();
+  const response = Response.json(sample.response);
+  const client = decisionsClient(async () => response);
+  void client.create(sample.request);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(response.bodyUsed).toBe(false);
+  expect(exporter.getFinishedSpans()).toHaveLength(2);
+});
+
+test('Decisions omits fields from a different question or answer type', async () => {
+  const exporter = getExporter();
+  const client = decisionsClient(async () =>
+    Response.json({
+      ...sample.response,
+      answers: [{type: 'refusal', name: null, choice: 'secret'}],
+    })
+  );
+  const question = {
+    type: 'predicate' as const,
+    instructions: 'OK?',
+    choices: [{value: 'secret'}],
+  };
+  await client.create({...sample.request, questions: [question]});
+  const attrs = exporter.getFinishedSpans()[0].attributes;
+  expect(attrs['openai.decisions.questions']).toBeUndefined();
+  expect(attrs['gen_ai.output.messages']).toBeUndefined();
+});
+
+test('Decisions inherits the user when a conversation has no turn', async () => {
+  const exporter = getExporter();
+  const conversation = Conversation.create({
+    userId: 'user-123',
+    userEmail: 'ada@example.com',
+  });
+  const client = decisionsClient(async () => Response.json(sample.response));
+  await client.create(sample.request);
+  conversation.end();
+  const spans = exporter.getFinishedSpans();
+  expect(spans).toHaveLength(2);
+  for (const span of spans) {
+    expect(span.attributes['user.id']).toBe('user-123');
+    expect(span.attributes['user.email']).toBe('ada@example.com');
+  }
+});
+
+test('Decisions leaves credentials in JSON input off spans', async () => {
+  const exporter = getExporter();
+  const client = decisionsClient(async (_, options) => {
+    expect(String(options?.body)).toContain('secret');
+    return Response.json(sample.response);
+  });
+  await client.create({
+    ...sample.request,
+    input: [
+      {
+        role: 'user',
+        content: [{type: 'input_json', data: {nested: [{api_key: 'secret'}]}}],
+      },
+    ],
+  });
+  for (const span of exporter.getFinishedSpans()) {
+    expect(JSON.stringify(span.attributes)).not.toContain('secret');
+  }
 });

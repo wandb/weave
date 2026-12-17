@@ -775,6 +775,8 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
           Turn.create({
             agentName: 'openai SDK',
             conversationId: conversation?.conversationId,
+            userId: conversation?.userId,
+            userEmail: conversation?.userEmail,
             attributes: conversation?.attributes,
           });
         if (!parent) turn.setAttributes(attributes);

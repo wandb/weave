@@ -33,6 +33,9 @@ function plain(value: unknown): boolean {
       ([key, descriptor]) =>
         (descriptor.enumerable || (Array.isArray(value) && key === 'length')) &&
         'value' in descriptor &&
+        !['api_key', 'auth_headers', 'authorization'].includes(
+          key.toLowerCase()
+        ) &&
         plain(descriptor.value)
     )
   );
@@ -62,10 +65,11 @@ function questionsJson(value: unknown, limit: number): string | undefined {
       )
     )
       return;
-    for (const [key, name] of [
-      ['choices', 'value'],
-      ['levels', 'label'],
+    for (const [kind, key, name] of [
+      ['choice', 'choices', 'value'],
+      ['score', 'levels', 'label'],
     ]) {
+      if ((q[key] !== undefined) !== (q.type === kind)) return;
       if (
         q[key] !== undefined &&
         !(
@@ -207,45 +211,42 @@ export function decisionRequest(args: unknown[]) {
 }
 
 export function decisionOutput(answers: Item[]): Message[] {
-  if (
-    !Array.isArray(answers) ||
-    answers.some(
-      answer =>
-        !answer ||
-        !['predicate', 'choice', 'score', 'refusal'].includes(answer.type) ||
-        (answer.name != null && typeof answer.name !== 'string') ||
-        (answer.choice !== undefined &&
-          !['string', 'boolean'].includes(typeof answer.choice)) ||
-        ['probability', 'confidence', 'score'].some(
-          key => answer[key] !== undefined && typeof answer[key] !== 'number'
-        ) ||
-        (answer.probabilities !== undefined &&
-          !Array.isArray(answer.probabilities)) ||
-        Object.keys(answer).some(
-          key =>
-            ![
-              'type',
-              'name',
-              'probability',
-              'choice',
-              'score',
-              'confidence',
-              'probabilities',
-            ].includes(key)
-        ) ||
-        answer.probabilities?.some(
+  if (!Array.isArray(answers)) return [];
+  for (const answer of answers) {
+    if (!answer || (answer.name != null && typeof answer.name !== 'string'))
+      return [];
+    const fields = ['type', 'name'];
+    if (answer.type === 'predicate') {
+      fields.push('probability');
+      if (typeof answer.probability !== 'number') return [];
+    } else if (answer.type === 'choice' || answer.type === 'score') {
+      fields.push(answer.type, 'confidence', 'probabilities');
+      const choice = answer.type === 'choice';
+      if (
+        (choice
+          ? !['string', 'boolean'].includes(typeof answer.choice)
+          : typeof answer.score !== 'number') ||
+        typeof answer.confidence !== 'number' ||
+        !Array.isArray(answer.probabilities) ||
+        answer.probabilities.some(
           (p: Item) =>
             !p ||
-            (p.label !== undefined && typeof p.label !== 'string') ||
-            !['string', 'boolean', 'number'].includes(typeof p.value) ||
             typeof p.probability !== 'number' ||
+            (choice
+              ? !['string', 'boolean'].includes(typeof p.value)
+              : typeof p.value !== 'number' || typeof p.label !== 'string') ||
             Object.keys(p).some(
-              k => !['value', 'label', 'probability'].includes(k)
+              k =>
+                k !== 'value' &&
+                k !== 'probability' &&
+                (choice || k !== 'label')
             )
         )
-    )
-  )
-    return [];
+      )
+        return [];
+    } else if (answer.type !== 'refusal') return [];
+    if (Object.keys(answer).some(key => !fields.includes(key))) return [];
+  }
   const messages: Message[] = [
     {
       role: 'assistant',
@@ -279,36 +280,31 @@ export function traceDecision(
   const then = promise.then.bind(promise);
   let parsing = false;
   let closed = false;
-  for (const method of [
-    'then',
-    'catch',
-    'finally',
-    'withResponse',
-    'asResponse',
-  ]) {
+  const observe = (raw?: Promise<Response>) => {
+    const success = (body: Item) => {
+      if (closed || (raw && parsing)) return;
+      closed = true;
+      finish(raw ? {} : (body ?? {}));
+    };
+    const failure = (error: unknown) => {
+      // A later parse can reject after the caller already got headers.
+      fail(error, closed);
+      closed = true;
+    };
+    const observed = raw ? raw.then(success, failure) : then(success, failure);
+    observed.catch(() => {
+      // An exporter failure must not replace the SDK result or error.
+    });
+  };
+  observe(promise.asResponse());
+  for (const method of ['then', 'catch', 'finally', 'withResponse']) {
     const original = promise[method].bind(promise);
     promise[method] = (...args: unknown[]) => {
-      const raw = method === 'asResponse' ? original(...args) : undefined;
-      if (!parsing && (!raw || !closed)) {
-        parsing = !raw;
-        const success = (body: Item) => {
-          if (closed || (raw && parsing)) return;
-          closed = true;
-          finish(raw ? {} : (body ?? {}));
-        };
-        const failure = (error: unknown) => {
-          // A later parse can reject after the caller already got headers.
-          fail(error, closed);
-          closed = true;
-        };
-        const observed = raw
-          ? raw.then(success, failure)
-          : then(success, failure);
-        observed.catch(() => {
-          // An exporter failure must not replace the SDK result or error.
-        });
+      if (!parsing) {
+        parsing = true;
+        observe();
       }
-      return raw ?? original(...args);
+      return original(...args);
     };
   }
   return promise;
