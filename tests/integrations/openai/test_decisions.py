@@ -405,7 +405,8 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
 
 
 @pytest.mark.parametrize(
-    "outer", ["tool", "llm", "replacement", "implicit", "explicit", "wrapped", "copied"]
+    "outer",
+    ["tool", "llm", "replacement", "implicit", "explicit", "wrapped", "copied", "body"],
 )
 @pytest.mark.parametrize("capture", ["true", "false"])
 def test_decisions_error(
@@ -420,7 +421,8 @@ def test_decisions_error(
     def fail(request: Any) -> Any:
         return httpx2.Response(400, json={"error": {"message": "sensitive input"}})
 
-    replaced = outer in {"replacement", "implicit", "explicit", "wrapped", "copied"}
+    different = outer in {"replacement", "implicit", "explicit"}
+    replaced = different or outer in {"wrapped", "copied", "body"}
     expected = RuntimeError if replaced else openai.BadRequestError
 
     def decide() -> None:
@@ -436,6 +438,9 @@ def test_decisions_error(
                 try:
                     client.decisions.create(**_REQUEST)
                 except openai.BadRequestError as exc:
+                    if outer == "body":
+                        message = exc.response.json()["error"]["message"]
+                        raise RuntimeError(message) from exc
                     if outer == "copied":
                         raise RuntimeError(str(exc)) from ValueError("primary")
                     if outer == "wrapped":
@@ -460,7 +465,7 @@ def test_decisions_error(
     for span in spans:
         assert span.status.status_code.name == "ERROR"
         assert "sensitive input" not in span.to_json()
-        if replaced and outer not in {"wrapped", "copied"} and span is spans[-1]:
+        if different and span is spans[-1]:
             assert span.status.description == "different"
         else:
             assert not span.status.description
@@ -507,6 +512,7 @@ def test_decisions_task_group_error(
     )
     chat, turn = exporter.get_finished_spans()
     assert turn.attributes["error.type"] == "ExceptionGroup"
+    assert turn.attributes["http.response.status_code"] == 400
     assert turn.status.status_code.name == "ERROR"
     assert "sensitive input" not in turn.to_json()
     assert "sensitive input" not in chat.to_json()

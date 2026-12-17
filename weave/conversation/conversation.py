@@ -191,6 +191,29 @@ def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
     return found
 
 
+def _repeats_private_error(error: BaseException, private: BaseException) -> bool:
+    # A wrapper can copy the SDK's formatted message or just the provider's text.
+    body = vars(private).get("body")
+    messages = (
+        private.args[0] if private.args else None,
+        body.get("message") if type(body) is dict else None,
+    )
+    while True:
+        if error is private or any(arg is private for arg in error.args):
+            return True
+        text = str(error)
+        if any(isinstance(msg, str) and msg and msg in text for msg in messages):
+            return True
+        # A TaskGroup can propagate a single failure inside an ExceptionGroup.
+        if not (
+            sys.version_info >= (3, 11)
+            and isinstance(error, builtins.BaseExceptionGroup)
+            and len(error.exceptions) == 1
+        ):
+            return False
+        error = error.exceptions[0]
+
+
 class _SpanBase(BaseModel):
     """Shared config for span classes that use ``model`` as a field name."""
 
@@ -328,13 +351,7 @@ class _SpanBase(BaseModel):
             span.set_attribute("error.type", error_type)
             causes = _private_causes(error, self._error_scope)
             for private, attributes in causes:
-                # A wrapper can repeat the provider message even with "from None".
-                message = private.args[0] if private.args else None
-                if (
-                    error is private
-                    or any(arg is private for arg in error.args)
-                    or (isinstance(message, str) and message and message in str(error))
-                ):
+                if _repeats_private_error(error, private):
                     span.set_status(StatusCode.ERROR)
                     span.set_attributes(attributes)
                     return self

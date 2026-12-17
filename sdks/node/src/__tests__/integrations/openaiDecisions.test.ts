@@ -426,7 +426,7 @@ for (const setupFails of [false, true]) {
       const raw = request.asResponse().catch((error: Error) => {
         expect(error.message).toContain('secret');
         tool.end({error});
-        sub.end({error: new Error(error.message, {cause: error})});
+        sub.end({error: new Error('secret', {cause: error})});
         turn.end({error: new Error('different', {cause: error})});
         return error;
       });

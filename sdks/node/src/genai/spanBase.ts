@@ -13,6 +13,21 @@ const privateErrors = globalSingleton(
   () => new WeakMap<Error, string>()
 );
 
+// A wrapper can copy the SDK's formatted message or just the provider's text.
+function repeatsPrivateError(error: Error, cause: Error): boolean {
+  if (error === cause) return true;
+  const body = Object.getOwnPropertyDescriptor(cause, 'error')?.value;
+  return [cause, body].some(source => {
+    const message =
+      source && Object.getOwnPropertyDescriptor(source, 'message')?.value;
+    return (
+      typeof message === 'string' &&
+      message.length > 0 &&
+      error.message.includes(message)
+    );
+  });
+}
+
 /**
  * Init fields shared by every emitter's `create()` factory.
  *
@@ -143,26 +158,15 @@ export abstract class SpanBase {
     const seen = new Set<Error>();
     let cause: unknown = error;
     while (cause instanceof Error && !seen.has(cause)) {
-      if (privateErrors.get(cause) === this.span.spanContext().traceId) {
-        const message = Object.getOwnPropertyDescriptor(
-          cause,
-          'message'
-        )?.value;
-        if (
-          cause === error ||
-          (typeof message === 'string' &&
-            message &&
-            error.message.includes(message))
-        ) {
-          const status = Object.getOwnPropertyDescriptor(
-            cause,
-            'status'
-          )?.value;
-          if (typeof status === 'number')
-            this.span.setAttribute('http.response.status_code', status);
-          this.span.setStatus({code: SpanStatusCode.ERROR});
-          return;
-        }
+      if (
+        privateErrors.get(cause) === this.span.spanContext().traceId &&
+        repeatsPrivateError(error, cause)
+      ) {
+        const status = Object.getOwnPropertyDescriptor(cause, 'status')?.value;
+        if (typeof status === 'number')
+          this.span.setAttribute('http.response.status_code', status);
+        this.span.setStatus({code: SpanStatusCode.ERROR});
+        return;
       }
       seen.add(cause);
       cause = Object.getOwnPropertyDescriptor(cause, 'cause')?.value;
