@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from math import isfinite
 from typing import Any
 
 import numpy as np
@@ -16,7 +17,7 @@ class EmbeddingSimilarityScorer(LLMScorer):
 
     This scorer leverages the LLM's embedding capabilities (via litellm.aembedding) to generate vector
     representations for both the provided output and target. It then calculates the cosine similarity between
-    these two vectors.
+    these two vectors. Scoring requires finite embeddings with nonzero norms.
 
     Attributes:
         model_id (str): The embedding model identifier. Defaults to `OPENAI_DEFAULT_EMBEDDING_MODEL`.
@@ -61,8 +62,14 @@ class EmbeddingSimilarityScorer(LLMScorer):
         """
         arr1 = np.array(vec1)
         arr2 = np.array(vec2)
-        cosine_sim = np.dot(arr1, arr2) / (np.linalg.norm(arr1) * np.linalg.norm(arr2))
-        cosine_sim = float(cosine_sim)
+        norm_product = float(np.linalg.norm(arr1)) * float(np.linalg.norm(arr2))
+        if not isfinite(norm_product):
+            raise ValueError("Cosine similarity requires finite embeddings and norms")
+        if norm_product == 0:
+            raise ValueError("Cosine similarity requires nonzero embeddings")
+        cosine_sim = float(np.dot(arr1, arr2)) / norm_product
+        if not isfinite(cosine_sim):
+            raise ValueError("Cosine similarity must be finite")
         return {
             "similarity_score": cosine_sim,
             "is_similar": cosine_sim >= self.threshold,

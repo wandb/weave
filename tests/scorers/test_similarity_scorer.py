@@ -1,4 +1,6 @@
+import json
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,3 +114,38 @@ async def test_similarity_scorer_eval2(similarity_scorer):
     assert result["EmbeddingSimilarityScorer"]["similarity_score"]["mean"] > 0.0
     assert result["EmbeddingSimilarityScorer"]["is_similar"]["true_count"] == 2
     assert result["EmbeddingSimilarityScorer"]["is_similar"]["true_fraction"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("invalid_embedding", "invalid_component", "error"),
+    [
+        (None, None, None),
+        (0, 0.0, "nonzero embeddings"),
+        (1, 0.0, "nonzero embeddings"),
+        (0, float("nan"), "finite embeddings"),
+        (1, float("inf"), "finite embeddings"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_similarity_scorer_requires_valid_embeddings(
+    monkeypatch, invalid_embedding, invalid_component, error
+):
+    vectors = [[1.0, 0.0], [1.0, 0.0]]
+    if invalid_embedding is not None:
+        vectors[invalid_embedding] = [invalid_component, 0.0]
+
+    async def aembedding(self, model_id, inputs):
+        return SimpleNamespace(data=[{"embedding": vector} for vector in vectors])
+
+    monkeypatch.setattr(EmbeddingSimilarityScorer, "_aembedding", aembedding)
+    scorer = EmbeddingSimilarityScorer()
+
+    if error is None:
+        result = await scorer.score(output="output", target="target")
+        assert json.loads(json.dumps(result, allow_nan=False)) == {
+            "similarity_score": 1.0,
+            "is_similar": True,
+        }
+    else:
+        with pytest.raises(ValueError, match=error):
+            await scorer.score(output="output", target="target")
