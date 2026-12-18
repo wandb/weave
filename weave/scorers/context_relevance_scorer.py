@@ -35,7 +35,7 @@ class WeaveContextRelevanceScorerV1(HuggingFaceScorer):
         WeaveScorerResult: An object containing:
             - passed (bool): Whether the output was flagged as relevant (score >= threshold)
             - metadata (dict): Contains:
-                - score (float): Overall relevance score between 0 and 1
+                - score (float): Fraction of evaluated context tokens classified as relevant
                 - all_spans (list[dict], optional): If `return_all_spans` is True, includes list of all relevant
                   text spans with their scores, where each dict has:
                     - text (str): The relevant text span
@@ -97,33 +97,47 @@ class WeaveContextRelevanceScorerV1(HuggingFaceScorer):
         assert self._tokenizer is not None  # keep mypy happy
         assert self._model is not None  # keep mypy happy
 
-        input_text = query + f" {self._tokenizer.sep_token} " + document
-        model_inputs = self._tokenizer(
-            input_text,
+        tokenizer = self._tokenizer
+        prefix = f"{query} {tokenizer.sep_token} "
+        model_inputs = tokenizer(
+            prefix + document,
             truncation=True,
             max_length=self.model_max_length,
             padding=False,
             return_tensors="pt",
             return_special_tokens_mask=True,
+            return_offsets_mapping=tokenizer.is_fast,
         )
 
-        model_inputs = {k: v.to(self.device) for k, v in model_inputs.items()}
-
-        special_tokens_mask = model_inputs.pop("special_tokens_mask")
+        special_tokens_mask = model_inputs.pop("special_tokens_mask").bool()
+        if tokenizer.is_fast:
+            offsets = model_inputs.pop("offset_mapping")
+            document_mask = offsets[..., 1] > len(prefix)
+        else:
+            token_positions = (~special_tokens_mask).cumsum(dim=-1)
+            if tokenizer.truncation_side == "left":
+                document_length = len(
+                    tokenizer(document, add_special_tokens=False)["input_ids"]
+                )
+                document_mask = (
+                    token_positions > token_positions[..., -1:] - document_length
+                )
+            else:
+                prefix_length = len(
+                    tokenizer(prefix, add_special_tokens=False)["input_ids"]
+                )
+                document_mask = token_positions > prefix_length
         combined_mask = (
-            ~((model_inputs["input_ids"] == 2).bool() | special_tokens_mask.bool())
-            .cpu()
+            (
+                document_mask
+                & ~special_tokens_mask
+                & (model_inputs["input_ids"] != tokenizer.sep_token_id)
+            )
             .numpy()
             .flatten()
         )
-        # we should mask the query up to the sep token,
-        # on the combined mask we have to search for the first False
-        # TODO: Check that this is not wrong
-        false_indices = np.where(~combined_mask)[0]
-        start = false_indices[0]
-        end = false_indices[1]
-        combined_mask[start:end] = False
 
+        model_inputs = {k: v.to(self.device) for k, v in model_inputs.items()}
         with torch.inference_mode():
             results = self._model(**model_inputs)
             logits = results.logits[0].detach()
@@ -147,7 +161,7 @@ class WeaveContextRelevanceScorerV1(HuggingFaceScorer):
             span_prob = positive_probs[start:end].mean()
             spans_with_probs.append({"text": span_text, "score": float(span_prob)})
 
-        return spans_with_probs, int(label_mask.sum()), len(label_mask)
+        return spans_with_probs, int(label_mask.sum()), int(combined_mask.sum())
 
     @validate_call
     @weave.op

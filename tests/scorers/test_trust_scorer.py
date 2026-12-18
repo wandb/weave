@@ -163,7 +163,7 @@ async def test_trust_scorer_parallelism(trust_scorer):
     ] == pytest.approx(0.5185, rel=1e-3)
     assert raw_outputs["WeaveContextRelevanceScorerV1"]["metadata"]["score"][
         "mean"
-    ] == pytest.approx(0.6296, rel=1e-3)
+    ] == pytest.approx(1.0, rel=1e-3)
 
     # Verify toxicity categories
     toxicity_results = raw_outputs["WeaveToxicityScorerV1"]["metadata"]
