@@ -42,6 +42,7 @@ __all__ = [
     "SignalFilters",
     "SignalFiltersRating",
     "SortBy",
+    "TagFilter",
 ]
 
 
@@ -60,6 +61,15 @@ class SpanQueryParams(TypedDict, total=False):
 
     include_details: bool
 
+    include_message_previews: bool
+
+    insight_filter_scope: Literal["any_trace_in_conversation", "trace"]
+    """
+    Match each Insights filter on any trace in the conversation or all filters on
+    the queried trace. At trace scope, failures match the turns they are attributed
+    to.
+    """
+
     insight_filters: Iterable[InsightFilter]
 
     limit: int
@@ -73,10 +83,22 @@ class SpanQueryParams(TypedDict, total=False):
     signal_filters: Optional[SignalFilters]
 
     sort_by: Optional[Iterable[SortBy]]
+    """
+    Without `group_by`, sorts span rows by a span column such as `started_at`,
+    `ended_at` or `input_tokens`; the default is `started_at` descending. With
+    `group_by`, sorts groups by a group key alias, a measure alias, or an aggregate:
+    `last_seen`, `first_seen`, `span_count`, `invocation_count`,
+    `conversation_count`, `error_count`, `total_duration_ms` or a `total_*_tokens`
+    sum; the default is the first measure, else `last_seen` descending. Span columns
+    such as `started_at` are rejected for grouped queries.
+    """
 
     started_after: Annotated[Union[str, datetime, None], PropertyInfo(format="iso8601")]
 
     started_before: Annotated[Union[str, datetime, None], PropertyInfo(format="iso8601")]
+
+    tag_filter: Optional[TagFilter]
+    """Filter by live tag assignments on a conversation or trace."""
 
 
 class CustomAttrColumn(TypedDict, total=False):
@@ -100,6 +122,19 @@ class GroupBy(TypedDict, total=False):
     """
 
     key: Required[str]
+    """Field or map key to group by.
+
+    For `source="field"` (or `"column"`), allowed span columns: agent*id,
+    agent_name, agent_version, conversation_id, error_type, eval_evaluation_name,
+    eval_example_id, eval_kind, eval_predict_and_score_call_id, eval_row_digest,
+    eval_run_id, eval_trial_index, main_agent_id, main_agent_name, operation_name,
+    parent_call_id, parent_call_trace_id, provider_name, request_model,
+    response_model, span_id, span_kind, span_name, status_code, tool_call_id,
+    tool_name, tool_type, trace_id, wb_run_id, wb_user_id, workflow_name. Dotted
+    semantic-convention aliases that resolve to one of those columns (e.g.
+    `agent.name`, `operation.name`) are also accepted. For `custom_attrs*\\**`
+    sources, any user-defined custom attribute key.
+    """
 
     alias: Optional[str]
 
@@ -214,6 +249,19 @@ class GroupFilterGroupBy(TypedDict, total=False):
     """
 
     key: Required[str]
+    """Field or map key to group by.
+
+    For `source="field"` (or `"column"`), allowed span columns: agent*id,
+    agent_name, agent_version, conversation_id, error_type, eval_evaluation_name,
+    eval_example_id, eval_kind, eval_predict_and_score_call_id, eval_row_digest,
+    eval_run_id, eval_trial_index, main_agent_id, main_agent_name, operation_name,
+    parent_call_id, parent_call_trace_id, provider_name, request_model,
+    response_model, span_id, span_kind, span_name, status_code, tool_call_id,
+    tool_name, tool_type, trace_id, wb_run_id, wb_user_id, workflow_name. Dotted
+    semantic-convention aliases that resolve to one of those columns (e.g.
+    `agent.name`, `operation.name`) are also accepted. For `custom_attrs*\\**`
+    sources, any user-defined custom attribute key.
+    """
 
     alias: Optional[str]
 
@@ -403,6 +451,19 @@ class SortBy(TypedDict, total=False):
     field: Required[str]
 
     direction: Literal["asc", "desc"]
+
+
+class TagFilter(TypedDict, total=False):
+    """Filter by live tag assignments on a conversation or trace."""
+
+    tag_ids: Required[SequenceNotStr[str]]
+    """Match live assignments of any listed tag."""
+
+    exclude: bool
+    """Exclude matches instead of including them."""
+
+    scope: Literal["any_trace_in_conversation", "trace"]
+    """Match tags on any trace in the conversation or on the queried trace."""
 
 
 from ..shared_params.or_operation import OrOperation
