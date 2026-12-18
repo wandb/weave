@@ -9,6 +9,7 @@ from weave.scorers.xml_scorer import ValidXMLScorer
         ("<answer>42</answer>", True),
         ({"output": "<answer>42</answer>"}, True),
         ({"output": "<answer>"}, False),
+        ({"output": "<answer>\ud800</answer>"}, False),
         ({}, False),
         ({"output": None}, False),
         ({"output": 42}, False),
