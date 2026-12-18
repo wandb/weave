@@ -9,6 +9,9 @@ def test_escape_key() -> None:
     assert escape_key("user[name]") == "user\\[name\\]"
     assert escape_key("user.name[0]") == "user\\.name\\[0\\]"
     assert escape_key("user.name[0].name") == "user\\.name\\[0\\]\\.name"
+    assert escape_key("a\\b") == "a\\\\b"
+    assert escape_key("foo\\") == "foo\\\\"
+    assert escape_key("a\\.b") == "a\\\\\\.b"
 
 
 class TestObjectPathToStr:
@@ -26,6 +29,11 @@ class TestObjectPathToStr:
 
     def test_escapes_brackets(self) -> None:
         assert ObjectPath(["foo[5]"]).to_str() == "foo\\[5\\]"
+
+    def test_escapes_backslashes(self) -> None:
+        assert ObjectPath(["foo\\bar"]).to_str() == "foo\\\\bar"
+        assert ObjectPath(["foo\\"]).to_str() == "foo\\\\"
+        assert ObjectPath(["foo\\.bar"]).to_str() == "foo\\\\\\.bar"
 
     def test_str(self) -> None:
         assert str(ObjectPath(["foo", "bar"])) == "foo.bar"
@@ -72,6 +80,25 @@ class TestObjectPathParseStr:
     def test_handles_escaped_chars(self) -> None:
         assert ObjectPath.parse_str("foo\\.bar").elements == ["foo.bar"]
         assert ObjectPath.parse_str("foo\\[").elements == ["foo["]
+        assert ObjectPath.parse_str("foo\\\\bar").elements == ["foo\\bar"]
+        assert ObjectPath.parse_str("foo\\\\").elements == ["foo\\"]
+
+    @pytest.mark.parametrize(
+        "elements",
+        [
+            ["a\\b"],
+            ["foo\\"],
+            ["a\\.b"],
+            ["a\\[0\\]"],
+            ["a\\", "b"],
+            ["a", "\\b"],
+            ["a\\", "\\b"],
+            ["a\\b", 0, "c\\.d"],
+        ],
+    )
+    def test_round_trip_with_backslashes(self, elements: list[str | int]) -> None:
+        path = ObjectPath(elements)
+        assert ObjectPath.parse_str(path.to_str()).elements == elements
 
     def test_handles_escaping_errors(self) -> None:
         with pytest.raises(ValueError, match="Invalid escape sequence"):
