@@ -2,6 +2,8 @@ import asyncio
 
 import pytest
 
+import weave
+from weave.evaluation import eval as evaluation_module
 from weave.flow.util import async_foreach
 
 
@@ -131,6 +133,70 @@ async def test_async_foreach_cancellation():
 
     # Check that we got the expected number of results before cancellation
     assert len(results) == 2
+
+
+@pytest.mark.asyncio
+async def test_async_foreach_close_cancels_pending_work():
+    worker_started = asyncio.Event()
+    worker_finished = asyncio.Event()
+    release_worker = asyncio.Event()
+
+    async def process(item):
+        if item == 0:
+            await worker_started.wait()
+            return item
+
+        worker_started.set()
+        try:
+            await release_worker.wait()
+        finally:
+            worker_finished.set()
+
+    results = async_foreach(range(2), process, max_concurrent_tasks=2)
+    assert await anext(results) == (0, 0, 0)
+    try:
+        await results.aclose()
+        assert worker_finished.is_set()
+    finally:
+        release_worker.set()
+        await asyncio.wait_for(worker_finished.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_evaluation_waits_for_workers_when_processing_raises(monkeypatch):
+    worker_started = asyncio.Event()
+    worker_finished = asyncio.Event()
+    release_worker = asyncio.Event()
+
+    class BrokenRow:
+        def __iter__(self):
+            raise ValueError("row processing failed")
+
+    async def predict_and_score(self, model, example):
+        if example["index"] == 0:
+            await worker_started.wait()
+            return BrokenRow()
+        worker_started.set()
+        try:
+            await release_worker.wait()
+        finally:
+            worker_finished.set()
+
+    @weave.op
+    def model(index):
+        return index
+
+    monkeypatch.setattr(weave.Evaluation, "predict_and_score", predict_and_score)
+    monkeypatch.setattr(evaluation_module, "get_weave_parallelism", lambda: 2)
+    evaluation = weave.Evaluation(dataset=[{"index": 0}, {"index": 1}])
+
+    try:
+        with pytest.raises(ValueError, match="row processing failed"):
+            await evaluation.evaluate(model)
+        assert worker_finished.is_set()
+    finally:
+        release_worker.set()
+        await asyncio.wait_for(worker_finished.wait(), timeout=1)
 
 
 @pytest.mark.asyncio
