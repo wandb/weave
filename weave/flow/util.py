@@ -5,7 +5,7 @@ import logging
 import multiprocessing
 import random
 from collections import defaultdict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,7 @@ async def async_foreach(
     sequence: Iterable[T],
     func: Callable[[T], Awaitable[U]],
     max_concurrent_tasks: int,
-) -> AsyncIterator[ItemReturnType]:
+) -> AsyncGenerator[ItemReturnType, None]:
     """Process items from a sequence concurrently with a maximum number of parallel tasks.
 
     This function loads items from the input sequence lazily to support large or infinite
