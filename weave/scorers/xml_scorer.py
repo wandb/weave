@@ -19,7 +19,7 @@ class ValidXMLScorer(Scorer):
 
         try:
             ET.fromstring(xml_string)
-        except ET.ParseError:
+        except (ET.ParseError, TypeError, UnicodeEncodeError):
             return {"xml_valid": False}
         else:
             return {"xml_valid": True}
