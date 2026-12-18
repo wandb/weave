@@ -1,5 +1,6 @@
 """Tests for the Context Relevance Scorer."""
 
+import re
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -40,20 +41,44 @@ iron, calcium, and aluminum."
 
 
 @pytest.mark.parametrize(
-    ("documents", "expected"),
-    [(["relevant"], 1.0), (["relevant", "three irrelevant tokens"], 0.25), ([""], 0.0)],
+    ("query", "documents", "expected"),
+    [
+        ("a relatively long query", ["relevant"], 1.0),
+        ("a relatively long query", ["relevant", "three irrelevant tokens"], 0.25),
+        ("a relatively long query", [""], 0.0),
+        ("q1 [SEP] q2", ["irrelevant"], 0.0),
+    ],
 )
-def test_score_uses_only_document_tokens(monkeypatch, documents, expected):
+@pytest.mark.parametrize("fast_tokenizer", [True, False])
+def test_score_uses_only_document_tokens(
+    monkeypatch, query, documents, expected, fast_tokenizer
+):
     import torch
 
-    def tokenize(text, **_kwargs):
-        query, document = text.split(" [SEP] ")
-        document_ids = [4 if word == "relevant" else 5 for word in document.split()]
-        ids = [1, *([3] * len(query.split())), 2, *document_ids, 2]
-        return {
+    def tokenize(
+        text, *, add_special_tokens=True, return_offsets_mapping=False, **_kwargs
+    ):
+        words = list(re.finditer(r"\S+", text))
+        ids_by_word = {
+            "[SEP]": 2,
+            "relevant": 4,
+            "irrelevant": 5,
+            "tokens": 5,
+            "three": 5,
+        }
+        ids = [ids_by_word.get(word[0], 3) for word in words]
+        if not add_special_tokens:
+            return {"input_ids": ids}
+        ids = [1, *ids, 2]
+        encoding = {
             "input_ids": torch.tensor([ids]),
             "special_tokens_mask": torch.tensor([[1, *([0] * (len(ids) - 2)), 1]]),
         }
+        if return_offsets_mapping:
+            encoding["offset_mapping"] = torch.tensor(
+                [[(0, 0), *(word.span() for word in words), (0, 0)]]
+            )
+        return encoding
 
     def predict(input_ids):
         relevant = (input_ids == 3) | (input_ids == 4)
@@ -63,11 +88,17 @@ def test_score_uses_only_document_tokens(monkeypatch, documents, expected):
 
     monkeypatch.setattr(WeaveContextRelevanceScorerV1, "model_post_init", Mock())
     scorer = WeaveContextRelevanceScorerV1()
-    scorer._tokenizer = Mock(side_effect=tokenize, sep_token="[SEP]")
+    scorer._tokenizer = Mock(
+        side_effect=tokenize,
+        sep_token="[SEP]",
+        sep_token_id=2,
+        is_fast=fast_tokenizer,
+        truncation_side="right",
+    )
     scorer._tokenizer.decode.return_value = "relevant"
     scorer._model = predict
 
-    result = scorer.score(query="a relatively long query", output=documents)
+    result = scorer.score(query=query, output=documents)
 
     assert result.metadata["score"] == pytest.approx(expected)
     assert result.passed == (expected >= scorer.threshold)
