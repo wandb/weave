@@ -7,6 +7,7 @@ import sys
 import textwrap
 import weakref
 from collections.abc import Iterator
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -457,7 +458,9 @@ def test_async_iterator_wrapper_close_needs_no_await_for_a_sync_close(recwarn):
     gc.collect()
 
     assert events == ["finish", "close"]
-    assert [str(warning.message) for warning in recwarn] == []
+    # Collection can also surface ResourceWarnings from earlier HTTP tests.
+    for warning in recwarn:
+        assert not issubclass(warning.category, RuntimeWarning), warning.message
 
 
 @pytest.mark.asyncio
@@ -486,6 +489,33 @@ async def test_async_iterator_wrapper_exit_exits_the_stream(
             await wrapper.close()
 
     assert events == expected
+
+
+def test_iterator_wrapper_exits_the_manager_that_returned_the_stream():
+    manager = MagicMock(spec=contextlib.AbstractContextManager)
+    manager.__enter__.return_value = iter([1])
+    wrapper = _SyncIteratorWrapper(
+        manager, lambda value: None, lambda error: None, lambda: None
+    )
+
+    with wrapper as stream:
+        assert next(stream) == 1
+
+    manager.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_async_iterator_wrapper_exits_the_manager_that_returned_the_stream():
+    manager = MagicMock(spec=contextlib.AbstractAsyncContextManager)
+    manager.__aenter__.return_value = _async_numbers()
+    wrapper = _AsyncIteratorWrapper(
+        manager, lambda value: None, lambda error: None, lambda: None
+    )
+
+    async with wrapper as stream:
+        assert await anext(stream) == 1
+
+    manager.__aexit__.assert_awaited_once_with(None, None, None)
 
 
 @pytest.mark.asyncio

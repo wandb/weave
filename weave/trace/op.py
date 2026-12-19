@@ -1529,6 +1529,8 @@ class _IteratorWrapperBase(Generic[V]):
         on_error: _OnErrorType,
         on_close: _OnCloseType,
     ) -> None:
+        # Entering a context manager can return a different object to iterate.
+        self._context_manager = iterator_or_ctx_manager
         self._iterator_or_ctx_manager = iterator_or_ctx_manager
         self._on_yield = on_yield
         self._on_error = on_error
@@ -1649,9 +1651,8 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
             self._iterator_or_ctx_manager.close()
 
     def __enter__(self) -> Self:
-        if hasattr(self._iterator_or_ctx_manager, "__enter__"):
-            # let's enter the context manager to get the stream iterator
-            self._iterator_or_ctx_manager = self._iterator_or_ctx_manager.__enter__()
+        if hasattr(self._context_manager, "__enter__"):
+            self._iterator_or_ctx_manager = self._context_manager.__enter__()
         return self
 
     def __exit__(
@@ -1662,10 +1663,8 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
     ) -> None:
         if exc_type and isinstance(exc_value, Exception):
             self._call_on_error_once(exc_value)
-        if hasattr(
-            self._iterator_or_ctx_manager, "__exit__"
-        ):  # case where is a context mngr
-            self._iterator_or_ctx_manager.__exit__(exc_type, exc_value, traceback)
+        if hasattr(self._context_manager, "__exit__"):
+            self._context_manager.__exit__(exc_type, exc_value, traceback)
         self._call_on_close_once()
 
 
@@ -1729,12 +1728,8 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
         return _AlreadyDone()
 
     async def __aenter__(self) -> Self:
-        if hasattr(
-            self._iterator_or_ctx_manager, "__aenter__"
-        ):  # let's enter the context manager
-            self._iterator_or_ctx_manager = (
-                await self._iterator_or_ctx_manager.__aenter__()
-            )
+        if hasattr(self._context_manager, "__aenter__"):
+            self._iterator_or_ctx_manager = await self._context_manager.__aenter__()
         return self
 
     async def __aexit__(
@@ -1745,10 +1740,8 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
     ) -> None:
         if exc_type and isinstance(exc_value, Exception):
             self._call_on_error_once(exc_value)
-        if hasattr(self._iterator_or_ctx_manager, "__aexit__"):
-            await self._iterator_or_ctx_manager.__aexit__(
-                exc_type, exc_value, traceback
-            )
+        if hasattr(self._context_manager, "__aexit__"):
+            await self._context_manager.__aexit__(exc_type, exc_value, traceback)
         self._call_on_close_once()
 
 
