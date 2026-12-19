@@ -440,6 +440,20 @@ async def test_iterator_wrapper_close_awaits_the_stream_close(
     assert events == expected
 
 
+@pytest.mark.asyncio
+async def test_async_iterator_wrapper_closes_the_source_after_one_item():
+    source = MagicMock(spec=["__aiter__", "close"])
+    source.__aiter__.return_value = [1, 2]
+    wrapper = _AsyncIteratorWrapper(
+        source, lambda value: None, lambda error: None, lambda: None
+    )
+
+    assert await anext(wrapper) == 1
+    await wrapper.close()
+
+    source.close.assert_called_once_with()
+
+
 def test_async_iterator_wrapper_close_needs_no_await_for_a_sync_close(recwarn):
     events = []
     stream = _AsyncIterableWithSyncClose(events)
