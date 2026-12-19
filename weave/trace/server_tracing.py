@@ -29,7 +29,7 @@ Contract for `traced_generator(name)`:
 
 from __future__ import annotations
 
-import asyncio
+import asyncio.coroutines
 import inspect
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -64,6 +64,27 @@ def _server_span(name: str) -> Iterator[None]:
             yield
         finally:
             otel_context.detach(token)
+
+
+# Before `inspect.markcoroutinefunction` (Python 3.12), libraries such as
+# asgiref marked sync callables that return awaitables by setting this
+# attribute. `asyncio.iscoroutinefunction` honours it, `inspect` does not, so
+# we keep checking it ourselves to stay compatible with those callables.
+_LEGACY_COROUTINE_MARKER = getattr(asyncio.coroutines, "_is_coroutine", None)
+
+
+def _is_coroutine_function(fn: Callable[..., Any]) -> bool:
+    """`inspect.iscoroutinefunction`, plus the legacy `_is_coroutine` marker.
+
+    Same answer as the deprecated `asyncio.iscoroutinefunction`, without its
+    `DeprecationWarning` on Python 3.14+.
+    """
+    if inspect.iscoroutinefunction(fn):
+        return True
+    return (
+        _LEGACY_COROUTINE_MARKER is not None
+        and getattr(fn, "_is_coroutine", None) is _LEGACY_COROUTINE_MARKER
+    )
 
 
 def _reject_unsupported_shape(
@@ -104,7 +125,7 @@ def traced(name: str) -> Callable[[F], F]:
     def deco(fn: F) -> F:
         _reject_unsupported_shape(fn, "@traced", allow="sync, async")
 
-        if asyncio.iscoroutinefunction(fn):
+        if _is_coroutine_function(fn):
 
             @wraps(fn)
             async def awrap(*args: Any, **kwargs: Any) -> Any:
