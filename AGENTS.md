@@ -12,6 +12,12 @@
 
 Since 2026-10-13 the trace server runs from wandb/core, in `services/weave-trace/src/trace_server_backend/` (wandb/core#58291). Send changes to the server, its migrations and its tests there, not to `weave/trace_server/`, `tests/trace_server/` or `tests/trace_server_migrator/` in this repo: wandb/weave#8018 deleted that copy. The server's API types live in core too, in `services/weave-trace/src/trace_server_backend/contract/` (wandb/core#58624), and the UI's builtin object schema is generated from that copy (wandb/core#58719). This repo has no `weave/shared/` any more: the client sends plain dicts in the generated client's params shape and reads the generated client's types. A request or response field is therefore added in core only and reaches the client with the regenerated client (see *Generated Files* below); a weave PR is needed only for client code that sets or reads it. The exception is the client's own copies of server models, which ignore or reject fields they do not know: the query, filter and sort models that a `SavedView` or `Monitor` stores, in `weave/trace/builtin_object_classes/query.py`, and the `Feedback` rows `get_feedback` returns, in `weave/trace/feedback.py`. A field the server adds to those needs a PR here too. PRs that add files under the old server paths or `weave/shared/` need a review from their code owners. The generated model provider and cost files are regenerated in core too, with `make update_model_providers` and `make update_costs` in `services/weave-trace`.
 
+## Recording authenticated HTTP requests
+
+Test fixtures that record generated-client requests attach event hooks to the
+existing HTTP client. Replacing that client drops its credential-backed HTTPX
+authentication.
+
 ## Python Import Rules
 
 **IMPORTANT: Always place imports at the top of Python files.**
@@ -96,6 +102,9 @@ transport. Failed token exchanges are cached in-process for 30 seconds to
 prevent request traffic from repeatedly calling an unavailable token endpoint.
 If the credentials file is not writable, the exchanged token remains cached
 in-process and credential persistence emits one warning per credentials object.
+Weave credential-cache writes and invalidation share a sidecar file lock across
+processes. Keep the lock around the complete read/compare/update operation and
+leave network token exchange outside it. Lock timeouts use in-process caching.
 
 ## Generated Files — Do Not Hand-Edit
 

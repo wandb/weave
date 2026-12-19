@@ -13,7 +13,6 @@ from tests.trace.util import DummyTestException
 from weave.trace import weave_client
 from weave.trace.context import weave_client_context
 from weave.trace.context.call_context import set_call_stack
-from weave.trace.env import ssl_verify
 from weave.trace.settings import replace_settings
 from weave.trace_server_bindings import remote_http_trace_server
 from weave.trace_server_bindings.async_batch_processor import AsyncBatchProcessor
@@ -25,7 +24,6 @@ from weave.trace_server_bindings.client_interface import TraceServerClientInterf
 from weave.trace_server_bindings.remote_http_trace_server import (
     RemoteHTTPTraceServer,
 )
-from weave.vendor.weave_server_sdk import DefaultHttpxClient
 from weave.wandb_interface import project_creator
 
 pytest_plugins = ["tests.conftest_lib.http_trace_server"]
@@ -596,11 +594,9 @@ def stainless_recording_server(client, monkeypatch):
         password=os.environ["WANDB_API_KEY"],
     )
     paths: list[str] = []
-    server._stainless_client = server._stainless_client.copy(
-        http_client=DefaultHttpxClient(
-            verify=ssl_verify(),
-            event_hooks={"request": [lambda request: paths.append(request.url.path)]},
-        )
+    # Keep the existing client's authentication while recording requests.
+    server._stainless_client._client.event_hooks["request"].append(
+        lambda request: paths.append(request.url.path)
     )
     try:
         yield server, paths
