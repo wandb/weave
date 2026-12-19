@@ -12,10 +12,13 @@ import weakref
 from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
+    AsyncIterable,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Generator,
+    Iterable,
     Iterator,
     Mapping,
 )
@@ -1528,7 +1531,10 @@ class _IteratorWrapperBase(Generic[V]):
         on_error: _OnErrorType,
         on_close: _OnCloseType,
     ) -> None:
+        # Entering a context manager can return a different object to iterate.
+        self._context_manager = iterator_or_ctx_manager
         self._iterator_or_ctx_manager = iterator_or_ctx_manager
+        self._source_iterable: Iterable | AsyncIterable | None = None
         self._on_yield = on_yield
         self._on_error = on_error
         self._on_close = on_close
@@ -1565,6 +1571,15 @@ class _IteratorWrapperBase(Generic[V]):
             self._on_finished_called = True
             self._detach_process_exit_finalizer()
 
+    def _close_stream(self) -> Any:
+        self._call_on_close_once()
+        # The iterable can own the HTTP response even when iter() returns a generator.
+        for stream in (self._source_iterable, self._iterator_or_ctx_manager):
+            close = getattr(stream, "close", None)
+            if callable(close):
+                return close()
+        return None
+
     def _call_on_error_once(self, e: Exception) -> None:
         if self._on_finished_called:
             self._detach_process_exit_finalizer()
@@ -1586,9 +1601,6 @@ class _IteratorWrapperBase(Generic[V]):
             self._detach_process_exit_finalizer()
 
     def __del__(self) -> None:
-        self._call_on_close_once()
-
-    def close(self) -> None:
         self._call_on_close_once()
 
     def __getattr__(self, name: str) -> Any:
@@ -1615,7 +1627,8 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
                 # This is kept as a type ignore because the `google-generativeai` pkg seems
                 # to yield an object that has properties of both value and iterator, but doesn't
                 # seem to pass the isinstance(obj, Iterator) check...
-                self._iterator_or_ctx_manager = iter(self._iterator_or_ctx_manager)  # type: ignore
+                self._source_iterable = self._iterator_or_ctx_manager
+                self._iterator_or_ctx_manager = iter(self._source_iterable)  # type: ignore
             except TypeError:
                 raise TypeError(
                     f"Cannot call next on an object of type {type(self._iterator_or_ctx_manager)}"
@@ -1645,10 +1658,13 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
         else:
             return value
 
+    def close(self) -> None:
+        self._close_stream()
+
     def __enter__(self) -> Self:
-        if hasattr(self._iterator_or_ctx_manager, "__enter__"):
-            # let's enter the context manager to get the stream iterator
-            self._iterator_or_ctx_manager = self._iterator_or_ctx_manager.__enter__()
+        if hasattr(self._context_manager, "__enter__"):
+            self._iterator_or_ctx_manager = self._context_manager.__enter__()
+            self._source_iterable = None
         return self
 
     def __exit__(
@@ -1659,11 +1675,17 @@ class _SyncIteratorWrapper(_IteratorWrapperBase[V]):
     ) -> None:
         if exc_type and isinstance(exc_value, Exception):
             self._call_on_error_once(exc_value)
-        if hasattr(
-            self._iterator_or_ctx_manager, "__exit__"
-        ):  # case where is a context mngr
-            self._iterator_or_ctx_manager.__exit__(exc_type, exc_value, traceback)
+        if hasattr(self._context_manager, "__exit__"):
+            self._context_manager.__exit__(exc_type, exc_value, traceback)
         self._call_on_close_once()
+
+
+class _AlreadyDone:
+    """An awaitable that finishes at once; dropping it unawaited warns about nothing."""
+
+    def __await__(self) -> Generator[Any, None, None]:
+        return
+        yield
 
 
 class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
@@ -1676,7 +1698,8 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
                 # This is kept as a type ignore because the `google-generativeai` pkg seems
                 # to yield an object that has properties of both value and iterator, but doesn't
                 # seem to pass the isinstance(obj, Iterator) check...
-                self._iterator_or_ctx_manager = aiter(self._iterator_or_ctx_manager)  # type: ignore
+                self._source_iterable = self._iterator_or_ctx_manager
+                self._iterator_or_ctx_manager = aiter(self._source_iterable)  # type: ignore
             except TypeError:
                 raise TypeError(
                     f"Cannot call anext on an object of type {type(self._iterator_or_ctx_manager)}"
@@ -1708,13 +1731,17 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
         else:
             return value
 
+    def close(self) -> Awaitable[None]:
+        # Not `async def`: a stream whose close() is synchronous must close without an await.
+        closing = self._close_stream()
+        if inspect.isawaitable(closing):
+            return closing
+        return _AlreadyDone()
+
     async def __aenter__(self) -> Self:
-        if hasattr(
-            self._iterator_or_ctx_manager, "__aenter__"
-        ):  # let's enter the context manager
-            self._iterator_or_ctx_manager = (
-                await self._iterator_or_ctx_manager.__aenter__()
-            )
+        if hasattr(self._context_manager, "__aenter__"):
+            self._iterator_or_ctx_manager = await self._context_manager.__aenter__()
+            self._source_iterable = None
         return self
 
     async def __aexit__(
@@ -1725,11 +1752,17 @@ class _AsyncIteratorWrapper(_IteratorWrapperBase[V]):
     ) -> None:
         if exc_type and isinstance(exc_value, Exception):
             self._call_on_error_once(exc_value)
+        if hasattr(self._context_manager, "__aexit__"):
+            await self._context_manager.__aexit__(exc_type, exc_value, traceback)
         self._call_on_close_once()
 
 
 class _DualIteratorWrapper(_SyncIteratorWrapper[V], _AsyncIteratorWrapper[V]):
     """Wraps a stream that supports both protocols itself, or neither."""
+
+    def close(self) -> Any:
+        # The wrapped close() may return a coroutine; return it for the caller to await.
+        return self._close_stream()
 
 
 _SYNC_STREAM_ATTRS = ("__iter__", "__enter__")

@@ -6,6 +6,7 @@ from unittest.mock import patch
 import boto3
 import botocore
 import pytest
+from botocore.eventstream import EventStream
 from moto import mock_aws
 
 import weave
@@ -540,6 +541,32 @@ def test_bedrock_converse(
     assert output["usage"]["inputTokens"] == model_usage["prompt_tokens"] == 40
     assert output["usage"]["outputTokens"] == model_usage["completion_tokens"] == 30
     assert output["usage"]["totalTokens"] == model_usage["total_tokens"] == 70
+
+
+@mock_aws
+def test_bedrock_converse_stream_close_after_one_event(
+    client: weave.trace.weave_client.WeaveClient,
+) -> None:
+    bedrock_client = boto3.client("bedrock-runtime", region_name="us-east-1")
+    patch_client(bedrock_client)
+    body = io.BytesIO()
+    event_stream = EventStream(body, None, None, "ConverseStream")
+
+    with (
+        patch.object(
+            EventStream, "__iter__", return_value=(e for e in MOCK_STREAM_EVENTS)
+        ),
+        patch(
+            "botocore.client.BaseClient._make_api_call",
+            return_value={"stream": event_stream},
+        ),
+    ):
+        response = bedrock_client.converse_stream(modelId=model_id, messages=messages)
+        stream = response["stream"]
+        assert next(stream) == MOCK_STREAM_EVENTS[0]
+        stream.close()
+
+    assert body.closed
 
 
 @mock_aws
