@@ -12,6 +12,8 @@ from weave.integrations.openai.openai_sdk import (
     openai_on_finish,
     openai_on_input_handler,
     serverless_inference_call_display_name,
+    should_use_accumulator,
+    should_use_responses_accumulator,
 )
 from weave.trace.autopatch import OpSettings
 from weave.trace.weave_client import WeaveClient
@@ -461,3 +463,31 @@ async def test_stream_options_not_injected_for_non_openai_base_url_async() -> No
     await wrapped(DummyCompletion("https://api.mistral.ai"), stream=True)
 
     assert "stream_options" not in captured
+
+
+@pytest.mark.parametrize(
+    ("extra_headers", "expected"),
+    [
+        ({"X-Stainless-Raw-Response": "true"}, False),
+        ({"X-Stainless-Raw-Response": "stream"}, False),
+        ({"x-stainless-raw-response": "stream"}, False),
+        ({"x-stainless-raw-response": "TRUE"}, False),
+        ({"X-Other-Header": "value"}, True),
+        (None, True),
+    ],
+)
+def test_should_use_accumulator_raw_response_header_case_insensitive(
+    extra_headers, expected
+) -> None:
+    import httpx
+
+    inputs = {"stream": True}
+    if extra_headers is not None:
+        inputs["extra_headers"] = extra_headers
+    assert should_use_accumulator(inputs) is expected
+    assert should_use_responses_accumulator(inputs) is expected
+
+    if isinstance(extra_headers, dict):
+        httpx_inputs = {"stream": True, "extra_headers": httpx.Headers(extra_headers)}
+        assert should_use_accumulator(httpx_inputs) is expected
+        assert should_use_responses_accumulator(httpx_inputs) is expected

@@ -364,15 +364,24 @@ def openai_accumulator(
 
 
 # Unlike other integrations, streaming is based on input flag
+def _is_raw_response_header_set(inputs: dict) -> bool:
+    extra_headers = inputs.get("extra_headers")
+    if not isinstance(extra_headers, Mapping):
+        return False
+    for key, value in extra_headers.items():
+        if isinstance(key, str) and key.lower() == "x-stainless-raw-response":
+            return isinstance(value, str) and value.lower() in {"true", "stream"}
+    return False
+
+
 def should_use_accumulator(inputs: dict) -> bool:
     return (
         isinstance(inputs, dict)
         and bool(inputs.get("stream"))
-        # This is very critical. When `"X-Stainless-Raw-Response` is true, the response
-        # is an APIResponse object. This is very hard to mock/patch for the streaming use
-        # case, so we don't even try.
-        and not inputs.get("extra_headers", {}).get("X-Stainless-Raw-Response")
-        == "true"
+        # This is very critical. When `"X-Stainless-Raw-Response` is "true" or "stream",
+        # the response is an APIResponse object. This is very hard to mock/patch for the
+        # streaming use case, so we don't even try.
+        and not _is_raw_response_header_set(inputs)
     )
 
 
@@ -761,7 +770,11 @@ def responses_accumulator(acc: Response | None, value: ResponseStreamEvent) -> R
 
 
 def should_use_responses_accumulator(inputs: dict) -> bool:
-    return isinstance(inputs, dict) and inputs.get("stream") is True
+    return (
+        isinstance(inputs, dict)
+        and inputs.get("stream") is True
+        and not _is_raw_response_header_set(inputs)
+    )
 
 
 def responses_on_finish_post_processor(value: Response | None) -> dict | None:
