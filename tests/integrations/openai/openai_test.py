@@ -1,15 +1,16 @@
 import json
 import os
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from typing import Any
 
 import httpx
 import pytest
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai._legacy_response import LegacyAPIResponse
 from openai._models import FinalRequestOptions
-from openai._response import APIResponse
+from openai._response import APIResponse, AsyncResponseContextManager
 from openai.types.chat import ChatCompletion
+from openai.types.responses import ResponseStreamEvent
 
 import weave
 from weave.integrations.integration_utilities import op_name_from_ref
@@ -1578,31 +1579,60 @@ def _sync_openai(stream: bytes) -> OpenAI:
 
 
 def _only_call(client: WeaveClient, op_name: str) -> Any:
-    calls = client.get_calls()
-    assert len(calls) == 1
-    call = calls[0]
+    (call,) = client.get_calls()
     assert op_name_from_ref(call.op_name) == op_name
     assert call.ended_at is not None
     return call
 
 
+class _CustomResponseStream(Stream[ResponseStreamEvent]):
+    iterated = False
+
+    def __iter__(self) -> Iterator[ResponseStreamEvent]:
+        self.iterated = True
+        return super().__iter__()
+
+
+class _CustomAsyncResponseStream(AsyncStream[ResponseStreamEvent]):
+    iterated = False
+
+    def __aiter__(self) -> AsyncIterator[ResponseStreamEvent]:
+        self.iterated = True
+        return super().__aiter__()
+
+
+@pytest.mark.parametrize("custom_stream", [False, True], ids=["default", "custom"])
 @pytest.mark.asyncio
 async def test_openai_responses_with_streaming_response_async(
-    client: WeaveClient,
+    client: WeaveClient, custom_stream: bool
 ) -> None:
-    oai = _async_openai(_sse(_streamed_response_events("Hello")))
+    oai = _async_openai(httpx.ByteStream(_sse(_streamed_response_events("Hello"))))
 
     async with oai.responses.with_streaming_response.create(
         model=STREAMING_RESPONSE_MODEL, input="Hi", stream=True
     ) as raw:
         assert raw.request_id == STREAMING_RESPONSE_REQUEST_ID
-        stream = await raw.parse()
-        assert await raw.parse() is stream
-        deltas = [
-            event.delta
-            async for event in stream
-            if event.type == "response.output_text.delta"
-        ]
+        default_stream = await raw.parse()
+        stream = default_stream
+        if custom_stream:
+            stream = await raw.parse(to=_CustomAsyncResponseStream)
+            assert stream is not default_stream
+            assert await raw.parse(to=_CustomAsyncResponseStream) is stream
+        assert await raw.parse() is default_stream
+
+        deltas = []
+        async for event in stream:
+            if event.type == "response.output_text.delta":
+                deltas.append(event.delta)
+            if custom_stream and event.type == "response.completed":
+                break
+
+        if custom_stream:
+            assert stream.iterated is True
+            assert isinstance(stream, _CustomAsyncResponseStream)
+            assert not raw.http_response.is_closed
+            await stream.close()
+            assert raw.http_response.is_closed
 
     assert deltas == ["Hello"]
     assert raw.http_response.is_closed
@@ -1615,17 +1645,30 @@ async def test_openai_responses_with_streaming_response_async(
     assert usage["total_tokens"] == 6
 
 
-def test_openai_responses_with_streaming_response_sync(client: WeaveClient) -> None:
+@pytest.mark.parametrize("custom_stream", [False, True], ids=["default", "custom"])
+def test_openai_responses_with_streaming_response_sync(
+    client: WeaveClient, custom_stream: bool
+) -> None:
     oai = _sync_openai(_sse(_streamed_response_events("Hello")))
 
     with oai.responses.with_streaming_response.create(
         model=STREAMING_RESPONSE_MODEL, input="Hi", stream=True
     ) as raw:
+        default_stream = raw.parse()
+        stream = default_stream
+        if custom_stream:
+            stream = raw.parse(to=_CustomResponseStream)
+            assert stream is not default_stream
+            assert raw.parse(to=_CustomResponseStream) is stream
+        assert raw.parse() is default_stream
         deltas = [
             event.delta
-            for event in raw.parse()
+            for event in stream
             if event.type == "response.output_text.delta"
         ]
+        if custom_stream:
+            assert stream.iterated is True
+            assert isinstance(stream, _CustomResponseStream)
 
     assert deltas == ["Hello"]
     assert raw.http_response.is_closed
@@ -1655,6 +1698,59 @@ async def test_openai_chat_with_streaming_response_async(client: WeaveClient) ->
 
     call = _only_call(client, "openai.chat.completions.create")
     assert call.output["choices"][0]["message"]["content"] == "Hello"
+    assert call.summary["usage"][STREAMING_RESPONSE_MODEL]["total_tokens"] == 6
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "chat.completions"])
+@pytest.mark.parametrize(
+    "extra_headers",
+    [
+        {"x-stainless-raw-response": "stream"},
+        httpx.Headers({"x-stainless-raw-response": "stream"}),
+    ],
+    ids=["dict", "httpx-headers"],
+)
+@pytest.mark.asyncio
+async def test_openai_streaming_response_with_lowercase_header(
+    client: WeaveClient, endpoint: str, extra_headers: Mapping[str, str]
+) -> None:
+    if endpoint == "responses":
+        body = _sse(_streamed_response_events("Hello"))
+    else:
+        body = _sse(_streamed_chat_chunks("Hello"), done=True)
+
+    async with _async_openai(httpx.ByteStream(body)) as oai:
+        if endpoint == "responses":
+            response = oai.responses.create(
+                model=STREAMING_RESPONSE_MODEL,
+                input="Hi",
+                stream=True,
+                extra_headers=extra_headers,
+            )
+        else:
+            response = oai.chat.completions.create(
+                model=STREAMING_RESPONSE_MODEL,
+                messages=[{"role": "user", "content": "Hi"}],
+                stream=True,
+                extra_headers=extra_headers,
+            )
+        async with AsyncResponseContextManager(response) as raw:
+            assert (
+                raw.http_response.request.headers["X-Stainless-Raw-Response"]
+                == "stream"
+            )
+            assert not raw.http_response.is_closed
+            async for _ in await raw.parse():
+                pass
+
+        assert raw.http_response.is_closed
+
+    call = _only_call(client, f"openai.{endpoint}.create")
+    assert call.exception is None
+    if endpoint == "responses":
+        assert call.output["output"][0]["content"][0]["text"] == "Hello"
+    else:
+        assert call.output["choices"][0]["message"]["content"] == "Hello"
     assert call.summary["usage"][STREAMING_RESPONSE_MODEL]["total_tokens"] == 6
 
 

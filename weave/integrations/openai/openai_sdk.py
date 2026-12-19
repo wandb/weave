@@ -3,12 +3,13 @@ from __future__ import annotations
 import importlib
 import logging
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from functools import partial, wraps
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from openai import AsyncStream, Stream
 
 # Do not import this module directly, it should only be invoked
 from openai._legacy_response import LegacyAPIResponse
@@ -39,7 +40,9 @@ from weave.trace.call import Call
 from weave.trace.op import (
     _add_accumulator,
     _default_on_input_handler,
+    _IteratorWrapper,
 )
+from weave.trace.op_accumulator import _Accumulator
 from weave.trace.op_protocol import Op, ProcessedInputs
 from weave.utils.stream_metrics import (
     WEAVE_STREAM_START_TIME,
@@ -114,6 +117,7 @@ def maybe_unwrap_api_response(value: Any) -> Any:
 
 
 RAW_RESPONSE_HEADER = "X-Stainless-Raw-Response"
+_RawResponse = TypeVar("_RawResponse", APIResponse, AsyncAPIResponse)
 
 
 def _is_streaming_raw_response(value: Any, inputs: dict) -> bool:
@@ -123,17 +127,15 @@ def _is_streaming_raw_response(value: Any, inputs: dict) -> bool:
     `X-Stainless-Raw-Response: stream` and returns an unparsed APIResponse. The
     caller gets the event stream from `parse()`, so that is where it is traced.
     """
-    if not isinstance(inputs, dict) or not inputs.get("stream"):
-        return False
-    extra_headers = inputs.get("extra_headers")
     return (
-        isinstance(extra_headers, Mapping)
-        and extra_headers.get(RAW_RESPONSE_HEADER) == "stream"
-        and isinstance(value, (APIResponse, AsyncAPIResponse))
+        isinstance(value, (APIResponse, AsyncAPIResponse))
+        and isinstance(inputs, dict)
+        and bool(inputs.get("stream"))
+        and value.http_response.request.headers.get(RAW_RESPONSE_HEADER) == "stream"
     )
 
 
-class _TracedStreamingResponse:
+class _TracedRawResponse(Generic[_RawResponse]):
     """An APIResponse from `with_streaming_response` whose parsed stream is traced.
 
     Everything except `parse()` and `close()` goes to the real response, so request
@@ -143,15 +145,14 @@ class _TracedStreamingResponse:
 
     def __init__(
         self,
-        response: APIResponse | AsyncAPIResponse,
-        trace_stream: Callable[[Any], Any],
-        on_finish: Callable[[Any, BaseException | None], None],
+        response: _RawResponse,
+        on_yield: Callable[[Any], None],
+        on_finish: Callable[[BaseException | None], None],
     ) -> None:
         self._response = response
-        self._trace_stream = trace_stream
+        self._on_yield = on_yield
         self._on_finish = on_finish
-        self._stream: Any = None
-        self._finished = False
+        self._traced_streams: set[int] = set()
 
     def __getattr__(self, name: str) -> Any:
         if name == "_response":
@@ -159,42 +160,46 @@ class _TracedStreamingResponse:
         return getattr(self._response, name)
 
     def _traced(self, stream: Any) -> Any:
-        # The SDK caches parse(), so every caller must get the same wrapper.
-        if self._stream is None:
-            self._stream = self._trace_stream(stream)
-        return self._stream
+        key = id(stream)
+        if not isinstance(stream, (Stream, AsyncStream)) or key in self._traced_streams:
+            return stream
+        # Trace the SDK iterator so the stream keeps its type, iteration, and close methods.
+        iterator = getattr(stream, "_iterator", None)
+        if isinstance(iterator, (Iterator, AsyncIterator)):
+            stream._iterator = _IteratorWrapper(
+                iterator,
+                self._on_yield,
+                self._on_finish,
+                partial(self._on_finish, None),
+            )
+            self._traced_streams.add(key)
+        return stream
 
-    def _finish(self) -> None:
-        if self._stream is not None:
-            # Ends the call with whatever was accumulated; a no-op once it has ended.
-            self._stream.close()
-        elif not self._finished:
-            self._on_finish(None, None)
-        self._finished = True
 
+class _TracedStreamingResponse(_TracedRawResponse[APIResponse]):
     def parse(self, *, to: type | None = None) -> Any:
-        if to is not None:
-            return self._response.parse(to=to)
-        return self._traced(self._response.parse())
+        if to is None:
+            return self._traced(self._response.parse())
+        return self._traced(self._response.parse(to=to))
 
     def close(self) -> None:
         try:
             self._response.close()
         finally:
-            self._finish()
+            self._on_finish(None)
 
 
-class _TracedAsyncStreamingResponse(_TracedStreamingResponse):
-    async def parse(self, *, to: type | None = None) -> Any:  # type: ignore[override]
-        if to is not None:
-            return await self._response.parse(to=to)
-        return self._traced(await self._response.parse())
+class _TracedAsyncStreamingResponse(_TracedRawResponse[AsyncAPIResponse]):
+    async def parse(self, *, to: type | None = None) -> Any:
+        if to is None:
+            return self._traced(await self._response.parse())
+        return self._traced(await self._response.parse(to=to))
 
-    async def close(self) -> None:  # type: ignore[override]
+    async def close(self) -> None:
         try:
             await self._response.close()
         finally:
-            self._finish()
+            self._on_finish(None)
 
 
 def _add_openai_accumulator(
@@ -222,16 +227,23 @@ def _add_openai_accumulator(
     def on_output(value: Any, on_finish: Callable, inputs: dict) -> Any:
         if not _is_streaming_raw_response(value, inputs):
             return accumulate(value, on_finish, inputs)
+
+        # Every parsed stream reads the same HTTP body and contributes to one call.
+        accumulator = _Accumulator(make_accumulator(inputs))
+        finished = False
+
+        def finish(exception: BaseException | None) -> None:
+            nonlocal finished
+            if not finished:
+                finished = True
+                on_finish(accumulator.get_state(), exception)
+
         response_cls = (
             _TracedAsyncStreamingResponse
             if isinstance(value, AsyncAPIResponse)
             else _TracedStreamingResponse
         )
-        return response_cls(
-            value,
-            lambda stream: accumulate(stream, on_finish, inputs),
-            on_finish,
-        )
+        return response_cls(value, accumulator.next, finish)
 
     op._on_output_handler = on_output
     return op
