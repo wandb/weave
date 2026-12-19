@@ -8,6 +8,7 @@ type Item = Record<string, any>;
 
 export const DECISIONS_CREATE = 'openai.decisions.create';
 
+/** OTel gives the span-specific setting precedence over the general attribute limit. */
 function attributeLimit(): number {
   const value =
     process.env.OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT ??
@@ -15,12 +16,13 @@ function attributeLimit(): number {
   return Number(value) > 0 ? Number(value) : Infinity;
 }
 
-// A getter or toJSON may change what the client sends. Never run it for tracing.
+/** Read an own data property without running a user getter on the client's behalf. */
 function field(obj: Item, key: string): any {
   const descriptor = Object.getOwnPropertyDescriptor(obj, key);
   return descriptor?.enumerable ? descriptor.value : undefined;
 }
 
+/** Reject iterators, accessors and custom serializers that tracing could consume or invoke. */
 function plain(value: unknown): boolean {
   if (value === null || typeof value !== 'object') {
     return (
@@ -42,6 +44,7 @@ function plain(value: unknown): boolean {
   );
 }
 
+/** Omit an unsupported question set as a unit to preserve answer indexes and avoid unknown content. */
 function questionsJson(value: unknown, limit: number): string | undefined {
   if (!Array.isArray(value) || !plain(value)) return;
   for (const q of value) {
@@ -100,6 +103,7 @@ function questionsJson(value: unknown, limit: number): string | undefined {
   return serverLength <= 262144 ? encoded : undefined;
 }
 
+/** Extract text for one role, excluding images and masking credential fields in JSON inputs. */
 function texts(value: string | Item[], role: string): string[] {
   if (typeof value === 'string') return [value];
   return value.flatMap(part => {
@@ -130,6 +134,7 @@ function texts(value: string | Item[], role: string): string[] {
   });
 }
 
+/** Split instructions from chat history and keep tool calls paired with their results. */
 function history(
   input: string | Item[],
   messages: Message[],
@@ -181,6 +186,7 @@ function history(
   }
 }
 
+/** Read the effective request after body overrides, subject to capture and attribute limits. */
 export function decisionRequest(args: unknown[]) {
   const capture = !['0', 'false', 'off', 'no'].includes(
     process.env.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT?.trim().toLowerCase() ??
@@ -225,6 +231,7 @@ export function decisionRequest(args: unknown[]) {
   return {model, inputMessages, systemInstructions, questions, capture};
 }
 
+/** Serialize one complete answer array, preserving unnamed refusals and boolean choices. */
 export function decisionOutput(answers: Item[]): Message[] {
   if (!Array.isArray(answers)) return [];
   for (const answer of answers) {
@@ -277,6 +284,7 @@ export function decisionOutput(answers: Item[]): Message[] {
 // Do not keep an ignored APIPromise alive just to finish its span.
 const ignored = new FinalizationRegistry<() => void>(end => end());
 
+/** Let a body reader or a flush finish an unread response exactly once. */
 function waitForReader(finish: (body: Item) => void) {
   if (!state.genAi.pendingDecisions) {
     state.genAi.pendingDecisions = new Set();
@@ -316,6 +324,10 @@ function waitForReader(finish: (body: Item) => void) {
   };
 }
 
+/**
+ * Observe failures immediately, but parse only when the application reads the body.
+ * An asResponse() call alone must leave the stream available to the caller.
+ */
 export function traceDecision(
   invoke: () => any,
   finish: (body: Item) => void,

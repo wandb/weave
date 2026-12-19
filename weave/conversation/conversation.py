@@ -161,6 +161,7 @@ def _error_scopes() -> tuple[_ErrorScope, ...]:
 
 
 def _hide_error_message(error: BaseException) -> None:
+    """Mark a provider exception for every active span that could record it on exit."""
     status = vars(error).get("status_code")
     attributes = {"http.response.status_code": status} if type(status) is int else {}
     for scope in _error_scopes():
@@ -168,7 +169,7 @@ def _hide_error_message(error: BaseException) -> None:
 
 
 def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
-    # Python formats chained errors and all members of a TaskGroup failure.
+    """Find marked exceptions that Python would print in a chain or task group."""
     if not scope:
         return []
     found: _ErrorScope = []
@@ -193,7 +194,7 @@ def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
 
 
 def _repeats_private_error(error: BaseException, private: BaseException) -> bool:
-    # A wrapper can copy the SDK's formatted message or just the provider's text.
+    """Distinguish wrappers that copy provider text from new application errors."""
     body = vars(private).get("body")
     messages = (
         private.args[0] if private.args else None,

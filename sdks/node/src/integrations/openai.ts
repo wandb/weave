@@ -746,11 +746,16 @@ function wrapStreamForTracing(args: {
   });
 }
 
+/**
+ * Trace one Decisions request as one chat span, even for multiple questions.
+ * Keep the SDK's APIPromise intact so raw response readers still own the body.
+ */
 function wrapDecisionsCreate(original: (...args: any[]) => any) {
   return (...args: unknown[]) => {
     if (!getGlobalClient()) return original(...args);
     const parent = activeTurn();
     const conversation = getCurrentConversation();
+    // Concurrent calls can share a conversation, but each needs its own active model span.
     return runIsolated(() => {
       Object.assign(getGenaiState(), {
         turn: parent ?? null,
@@ -811,6 +816,7 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
         },
         (reason, closed) => {
           const error = reason instanceof Error ? reason : new Error();
+          // Even after a flush, a caller can forward the same error to its outer turn.
           SpanBase.hideErrorMessage(turn, error);
           if (closed) return;
           llm?.end({error});

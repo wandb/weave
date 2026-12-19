@@ -14,11 +14,7 @@ from weave.conversation.conversation_otel import (
     _serialize_system_instructions,
 )
 from weave.trace.settings import should_redact_pii
-from weave.utils.pii_redaction import (
-    redact_messages,
-    redact_pii_string,
-    redact_system_instructions,
-)
+from weave.utils import pii_redaction
 from weave.utils.sanitize import REDACTED_VALUE, should_redact
 
 OPERATION = "openai.decisions.create"
@@ -46,9 +42,8 @@ def _plain(value: Any) -> bool:
 
 def _decisions_json(value: Any) -> str:
     if should_redact_pii():
-        # Redact the original text before escaping Unicode for the trace server.
-        raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
-        value = json.loads(redact_pii_string(raw))
+        # Normalize nested tuples to lists before the redactor walks the values.
+        value = pii_redaction.redact_pii(json.loads(json.dumps(value, allow_nan=False)))
     return json.dumps(value, allow_nan=False)
 
 
@@ -82,7 +77,10 @@ def _questions(value: Any, limit: int) -> str | None:
         ):
             if (key in question) != (question["type"] == kind):
                 return None
-            for item in question.get(key, []):
+            options = question.get(key, ())
+            if not isinstance(options, (list, tuple)):
+                return None
+            for item in options:
                 if not isinstance(item, dict) or item.keys() - {field, "description"}:
                     return None
                 if not (
@@ -208,8 +206,8 @@ def input_attributes(body: dict[str, Any], limit: int | None) -> dict[str, str]:
         if _plain(value):
             messages, instructions = _history(value)
             if should_redact_pii():
-                messages = redact_messages(messages)
-                instructions = redact_system_instructions(instructions)
+                messages = pii_redaction.redact_messages(messages)
+                instructions = pii_redaction.redact_system_instructions(instructions)
             for key, encoded in (
                 ("gen_ai.input.messages", _serialize_input_messages(messages)),
                 (

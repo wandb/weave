@@ -8,12 +8,13 @@ import {
 import {ATTR_ERROR_TYPE} from './semconv';
 import {globalSingleton} from '../utils/globalSingleton';
 
+/** Maps a sensitive provider error to its trace ID without retaining the error after use. */
 const privateErrors = globalSingleton(
   '_weave_private_errors',
   () => new WeakMap<Error, string>()
 );
 
-// A wrapper can copy the SDK's formatted message or just the provider's text.
+/** Only inspect a known private cause. A distinct application error should keep its message. */
 function repeatsPrivateError(error: Error, cause: Error): boolean {
   if (error === cause) return true;
   const body = Object.getOwnPropertyDescriptor(cause, 'error')?.value;
@@ -102,7 +103,7 @@ export abstract class SpanBase {
 
   protected constructor(protected readonly span: Span) {}
 
-  /** @internal Keep sensitive error text out of this turn and its children. */
+  /** @internal A provider error can echo the input when a parent span records it again. */
   static hideErrorMessage(span: SpanBase, error: Error): void {
     privateErrors.set(error, span.span.spanContext().traceId);
   }

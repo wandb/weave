@@ -8,7 +8,9 @@ import json
 import re
 import sys
 from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import openai
 import pytest
@@ -148,6 +150,25 @@ def test_decisions_round_trip(exporter: InMemorySpanExporter) -> None:
     answers = json.loads(parts[0]["content"])
     assert answers == _RESPONSE["answers"]
     assert answers[2]["choice"] is False
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [None, {**_RESPONSE["usage"], "output_tokens_details": {"reasoning_tokens": None}}],
+)
+def test_decisions_partial_usage(exporter: InMemorySpanExporter, usage: Any) -> None:
+    with _client(
+        lambda _: httpx2.Response(200, json={**_RESPONSE, "usage": usage})
+    ) as client:
+        result = client.decisions.create(**_REQUEST)
+    assert result.answers[2].choice is False
+    attrs = _chat(exporter)
+    assert attrs["gen_ai.response.model"] == _RESPONSE["model"]
+    assert attrs["gen_ai.output.type"] == "json"
+    parts = json.loads(attrs["gen_ai.output.messages"])[0]["parts"]
+    assert json.loads(parts[0]["content"]) == _RESPONSE["answers"]
+    if usage is not None:
+        assert attrs["gen_ai.usage.input_tokens"] == 159
 
 
 def test_decisions_history_and_override(exporter: InMemorySpanExporter) -> None:
@@ -349,6 +370,8 @@ def test_decisions_question_limit(exporter: InMemorySpanExporter, extra: int) ->
         "content",
         "image",
         "extra",
+        "empty_string",
+        "empty_mapping",
     ],
 )
 def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) -> None:
@@ -368,6 +391,10 @@ def test_decisions_preserves_inputs(exporter: InMemorySpanExporter, field: str) 
         )
     elif field == "extra":
         questions[0]["choices"] = [{"value": "secret"}]
+    elif field == "empty_string":
+        questions[2]["choices"] = ""
+    elif field == "empty_mapping":
+        questions.append({"type": "score", "instructions": "Score", "levels": {}})
     elif field in {"instructions", "image"}:
         questions[0]["instructions"] = (
             iter([{"type": "input_text", "text": "test"}])
@@ -641,13 +668,15 @@ def test_decisions_async_retry_and_cancellation(exporter: InMemorySpanExporter) 
 def test_decisions_ambient_parent_and_redaction(
     exporter: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def redact(value: str) -> str:
-        return value.replace("José García", "redacted")
-
-    monkeypatch.setattr("weave.integrations.openai.decisions.redact_pii_string", redact)
+    replacement = '"redacted"'
+    anonymizer = Mock()
+    anonymizer.anonymize.side_effect = lambda text, **_: SimpleNamespace(
+        text=replacement
+        if text == "José García"
+        else text.replace("José García", "redacted")
+    )
     monkeypatch.setattr(
-        "weave.utils.pii_redaction.redact_pii",
-        lambda data: json.loads(redact(json.dumps(data, ensure_ascii=False))),
+        "weave.utils.pii_redaction._get_engines", lambda: (Mock(), anonymizer)
     )
     content = [{"type": "input_json", "data": {"name": "José García"}}]
     question = {"type": "predicate", "name": "José García", "instructions": "Urgent?"}
@@ -673,10 +702,10 @@ def test_decisions_ambient_parent_and_redaction(
     inputs = json.loads(attrs["gen_ai.input.messages"])[0]["parts"]
     assert json.loads(inputs[0]["content"]) == {"name": "redacted"}
     assert json.loads(attrs["openai.decisions.questions"]) == [
-        {**question, "name": "redacted"}
+        {**question, "name": replacement}
     ]
     parts = json.loads(attrs["gen_ai.output.messages"])[0]["parts"]
-    assert json.loads(parts[0]["content"]) == [{**answer, "name": "redacted"}]
+    assert json.loads(parts[0]["content"]) == [{**answer, "name": replacement}]
 
 
 @pytest.mark.parametrize(
@@ -735,10 +764,11 @@ def test_decisions_span_limit_after_redaction(
     monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", provider)
     monkeypatch.setattr(
         "weave.utils.pii_redaction.redact_pii",
-        lambda data: {**data, "parts": [{"type": "text", "content": "x" * 129}]},
-    )
-    monkeypatch.setattr(
-        "weave.integrations.openai.decisions.redact_pii_string", lambda s: s
+        lambda data: (
+            {**data, "parts": [{"type": "text", "content": "x" * 129}]}
+            if isinstance(data, dict)
+            else data
+        ),
     )
     try:
         with override_settings(redact_pii=True), _client(_ok) as client:

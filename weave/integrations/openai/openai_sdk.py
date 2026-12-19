@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import inspect
 import logging
 import time
@@ -880,22 +880,20 @@ def _trace_decisions(kwargs: dict[str, Any]) -> Iterator[Callable[[Any], None] |
         # Never parse raw or streaming responses on behalf of the caller.
         with suppress(Exception):
             if llm is not None and "answers" in vars(response):
-                usage = response.usage.model_dump()
-                _normalize_openai_cache_tokens(usage)
-                usage["reasoning_tokens"] = (
-                    usage.get("output_tokens_details") or {}
-                ).get("reasoning_tokens", 0)
-                llm.record(
-                    output_type="json",
-                    response_model=response.model,
-                    usage=Usage(**usage),
-                )
+                llm.record(output_type="json", response_model=response.model)
                 if capture:
                     llm.set_attributes(decisions.output(response, limit))
+                if response.usage is not None:
+                    usage = response.usage.model_dump()
+                    _normalize_openai_cache_tokens(usage)
+                    details = usage.get("output_tokens_details") or {}
+                    usage["reasoning_tokens"] = details.get("reasoning_tokens") or 0
+                    llm.record(usage=Usage(**usage))
 
     try:
         yield finish
     except BaseException as error:
+        # Provider errors can echo the request even when content capture is off.
         _hide_error_message(error)
         with suppress(Exception):
             spans.__exit__(type(error), error, error.__traceback__)
