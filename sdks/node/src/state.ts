@@ -47,6 +47,7 @@ type State = {
      * first tracer is pulled; reset on a project switch.
      */
     provider: {tracerProvider: BasicTracerProvider; projectId: string} | null;
+    pendingDecisions?: Set<(shutdown?: boolean) => void>;
 
     providerRegistered: boolean;
 

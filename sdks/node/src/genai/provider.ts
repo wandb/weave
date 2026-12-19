@@ -56,6 +56,10 @@ export function getWeaveTracerProvider(): BasicTracerProvider | null {
   return state.genAi.provider?.tracerProvider ?? null;
 }
 
+export function finishPendingDecisions(shutdown = false): void {
+  state.genAi.pendingDecisions?.forEach(end => end(shutdown));
+}
+
 /**
  * The project the cached provider routes to, or `null` if none is built yet.
  * Lets `init()` detect a project switch and decide to tear the provider down.
@@ -74,6 +78,7 @@ export function shutdownWeaveTracerProvider(): void {
   if (!cached) {
     return;
   }
+  finishPendingDecisions(true);
   void cached.tracerProvider.shutdown().catch(() => {
     // Nothing actionable if the old provider fails to drain; we're replacing it.
   });

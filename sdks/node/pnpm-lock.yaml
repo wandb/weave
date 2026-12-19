@@ -93,6 +93,9 @@ importers:
       openai:
         specifier: ^6.45.0
         version: 6.45.0(ws@8.20.1)(zod@4.4.3)
+      openai7:
+        specifier: npm:openai@7.76.0
+        version: openai@7.76.0(google-auth-library@10.7.0)(ws@8.20.1)(zod@4.4.3)
       prettier:
         specifier: ^3.3.3
         version: 3.3.3
@@ -3631,6 +3634,33 @@ packages:
       '@smithy/hash-node':
         optional: true
       '@smithy/signature-v4':
+        optional: true
+      ws:
+        optional: true
+      zod:
+        optional: true
+
+  openai@7.76.0:
+    resolution: {integrity: sha512-eZdNlBzrTE0z0Hc98HmSSxd2a+Tlwgwul+IRBgxK6EOXAGwe6FuIPaWyHWo5CVvD3n11Djdl2EOXbrxofqVyqA==}
+    engines: {node: '>=22.0.0'}
+    peerDependencies:
+      '@aws-sdk/credential-provider-node': '>=3.972.0 <4'
+      '@smithy/hash-node': '>=4.3.0 <5'
+      '@smithy/signature-v4': '>=5.4.0 <6'
+      google-auth-library: '>=9.15.1 <12'
+      undici: '>=5 <9'
+      ws: ^8.21.0
+      zod: ^3.25 || ^4.0
+    peerDependenciesMeta:
+      '@aws-sdk/credential-provider-node':
+        optional: true
+      '@smithy/hash-node':
+        optional: true
+      '@smithy/signature-v4':
+        optional: true
+      google-auth-library:
+        optional: true
+      undici:
         optional: true
       ws:
         optional: true
@@ -9170,6 +9200,12 @@ snapshots:
   openai@6.45.0(ws@8.21.0)(zod@4.4.3):
     optionalDependencies:
       ws: 8.21.0
+      zod: 4.4.3
+
+  openai@7.76.0(google-auth-library@10.7.0)(ws@8.20.1)(zod@4.4.3):
+    optionalDependencies:
+      google-auth-library: 10.7.0
+      ws: 8.20.1
       zod: 4.4.3
 
   optionator@0.9.4:

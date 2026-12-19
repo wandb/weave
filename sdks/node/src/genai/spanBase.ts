@@ -6,6 +6,42 @@ import {
 } from '@opentelemetry/api';
 
 import {ATTR_ERROR_TYPE} from './semconv';
+import {globalSingleton} from '../utils/globalSingleton';
+
+/** Maps a sensitive provider error to its trace ID without retaining the error after use. */
+const privateErrors = globalSingleton(
+  '_weave_private_errors',
+  () => new WeakMap<Error, string>()
+);
+
+/** Only inspect a known private cause. A distinct application error should keep its message. */
+function repeatsPrivateError(error: Error, cause: Error): boolean {
+  if (error === cause) return true;
+  const body = Object.getOwnPropertyDescriptor(cause, 'error')?.value;
+  return [cause, body].some(source => {
+    const message =
+      source && Object.getOwnPropertyDescriptor(source, 'message')?.value;
+    if (typeof message !== 'string' || !message) return false;
+    // "invalid age" can be part of "invalid agent configuration".
+    const text = error.message;
+    const startsWord = /^[\p{L}\p{N}]/u;
+    const endsWord = /[\p{L}\p{N}]$/u;
+    for (
+      let i = text.indexOf(message);
+      i !== -1;
+      i = text.indexOf(message, i + 1)
+    ) {
+      if (startsWord.test(message) && endsWord.test(text.slice(0, i))) continue;
+      if (
+        endsWord.test(message) &&
+        startsWord.test(text.slice(i + message.length))
+      )
+        continue;
+      return true;
+    }
+    return text.includes(JSON.stringify(message));
+  });
+}
 
 /**
  * Init fields shared by every emitter's `create()` factory.
@@ -66,6 +102,11 @@ export abstract class SpanBase {
   protected _ended = false;
 
   protected constructor(protected readonly span: Span) {}
+
+  /** @internal A provider error can echo the input when a parent span records it again. */
+  static hideErrorMessage(span: SpanBase, error: Error): void {
+    privateErrors.set(error, span.span.spanContext().traceId);
+  }
 
   /**
    * Set multiple attributes on the span at once. Warns and no-ops after
@@ -129,6 +170,22 @@ export abstract class SpanBase {
       ATTR_ERROR_TYPE,
       error.name || error.constructor?.name || 'Error'
     );
+    const seen = new Set<Error>();
+    let cause: unknown = error;
+    while (cause instanceof Error && !seen.has(cause)) {
+      if (
+        privateErrors.get(cause) === this.span.spanContext().traceId &&
+        repeatsPrivateError(error, cause)
+      ) {
+        const status = Object.getOwnPropertyDescriptor(cause, 'status')?.value;
+        if (typeof status === 'number')
+          this.span.setAttribute('http.response.status_code', status);
+        this.span.setStatus({code: SpanStatusCode.ERROR});
+        return;
+      }
+      seen.add(cause);
+      cause = Object.getOwnPropertyDescriptor(cause, 'cause')?.value;
+    }
     this.span.setStatus({
       code: SpanStatusCode.ERROR,
       ...(error.message ? {message: error.message} : {}),
