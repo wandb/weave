@@ -42,7 +42,7 @@ jobs:
   # and potential build failures in core.
   notify-core:
     name: notify wandb/core of release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-2-cores
     if: "!inputs.is_test"
     needs: [build-release]
 
