@@ -240,21 +240,23 @@ def output(result: Any, limit: int | None) -> dict[str, str]:
                 p.model_extra for p in getattr(answer, "probabilities", ())
             ):
                 return {}
-            answers.append(
-                answer.model_dump(
-                    exclude_unset=True,
-                    warnings="error",
-                    include={
-                        "type": True,
-                        "name": True,
-                        "choice": True,
-                        "score": True,
-                        "confidence": True,
-                        "probability": True,
-                        "probabilities": {"__all__": {"value", "label", "probability"}},
-                    },
-                )
+            # Pydantic before 2.7 only accepts a boolean for warnings. Validate
+            # the selected fields explicitly because the client can skip validation.
+            fields = answer.model_dump(
+                exclude_unset=True,
+                warnings=False,
+                include={
+                    "type": True,
+                    "name": True,
+                    "choice": True,
+                    "score": True,
+                    "confidence": True,
+                    "probability": True,
+                    "probabilities": {"__all__": {"value", "label", "probability"}},
+                },
             )
+            type(answer).model_validate(fields, strict=True)
+            answers.append(fields)
         encoded = _decisions_json(answers)
         content = _serialize_output_messages(
             [Message(role="assistant", content=encoded)]

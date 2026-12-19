@@ -72,6 +72,8 @@ jobs:
       - run: |
           uv run --locked --group test --with openai==3.71.0 python -c 'import httpx2, openai.resources.decisions'
           uv run --locked --group test --with openai==3.71.0 python -m pytest tests/integrations/openai/test_decisions.py
+      - name: Check Decisions with the older Pydantic serializer
+        run: uv run --locked --group test --with openai==3.71.0 --with pydantic==2.6.4 python -m pytest tests/integrations/openai/test_decisions.py
 
   trace_no_server:
     name: Trace non-trace server tests
