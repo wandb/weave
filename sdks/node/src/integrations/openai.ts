@@ -795,7 +795,7 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
       }
       return traceDecision(
         () => original(...args),
-        body => {
+        (body, endTime) => {
           const usage = body.usage;
           llm?.record({
             outputType: 'json',
@@ -811,8 +811,8 @@ function wrapDecisionsCreate(original: (...args: any[]) => any) {
               reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
             },
           });
-          llm?.end();
-          if (!parent) turn.end();
+          llm?.end({endTime});
+          if (!parent) turn.end({endTime});
         },
         (reason, closed) => {
           const error = reason instanceof Error ? reason : new Error();

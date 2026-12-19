@@ -192,6 +192,14 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
                 password: 'secret',
                 access_token: 'secret',
                 clientSecret: 'secret',
+                token: 'secret',
+                refresh_token: 'secret',
+                Secret: 'secret',
+                private_key: 'secret',
+                cookie: 'secret',
+                'set-cookie': 'secret',
+                'x-auth-token': 'secret',
+                token_count: 3,
               },
             ],
           },
@@ -297,6 +305,14 @@ test('Decisions uses the effective body, preserving tool IDs and omitting images
         password: 'REDACTED',
         access_token: 'REDACTED',
         clientSecret: 'REDACTED',
+        token: 'REDACTED',
+        refresh_token: 'REDACTED',
+        Secret: 'REDACTED',
+        private_key: 'REDACTED',
+        cookie: 'REDACTED',
+        'set-cookie': 'REDACTED',
+        'x-auth-token': 'REDACTED',
+        token_count: 3,
       },
     ],
   });
@@ -563,9 +579,16 @@ test('Decisions finishes an unread response on flush', async () => {
   const client = decisionsClient(async () => response);
   void client.create(sample.request);
   await new Promise<void>(resolve => setImmediate(resolve));
+  const headersAt = performance.timeOrigin + performance.now();
+  await new Promise(resolve => setTimeout(resolve, 30));
   await flushOTel();
   expect(response.bodyUsed).toBe(false);
-  expect(exporter.getFinishedSpans()).toHaveLength(2);
+  const spans = exporter.getFinishedSpans();
+  expect(spans).toHaveLength(2);
+  for (const span of spans) {
+    const [seconds, nanos] = span.endTime;
+    expect(seconds * 1000 + nanos / 1e6).toBeLessThanOrEqual(headersAt + 5);
+  }
 });
 
 test('Decisions omits fields from a different question or answer type', async () => {

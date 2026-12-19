@@ -111,6 +111,13 @@ def _redact_input_json(value: Any) -> Any:
                     "password",
                     "accesstoken",
                     "clientsecret",
+                    "token",
+                    "refreshtoken",
+                    "secret",
+                    "privatekey",
+                    "cookie",
+                    "setcookie",
+                    "xauthtoken",
                 }
                 or name.endswith("apikey")
             ):

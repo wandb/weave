@@ -118,6 +118,13 @@ function texts(value: string | Item[], role: string): string[] {
               'password',
               'accesstoken',
               'clientsecret',
+              'token',
+              'refreshtoken',
+              'secret',
+              'privatekey',
+              'cookie',
+              'setcookie',
+              'xauthtoken',
             ].includes(name)
             ? 'REDACTED'
             : value;
@@ -285,7 +292,7 @@ export function decisionOutput(answers: Item[]): Message[] {
 const ignored = new FinalizationRegistry<() => void>(end => end());
 
 /** Let a body reader or a flush finish an unread response exactly once. */
-function waitForReader(finish: (body: Item) => void) {
+function waitForReader(finish: (body: Item, endTime?: number) => void) {
   if (!state.genAi.pendingDecisions) {
     state.genAi.pendingDecisions = new Set();
     // The provider's shutdown hook may belong to an older copy of Weave.
@@ -294,17 +301,18 @@ function waitForReader(finish: (body: Item) => void) {
     );
   }
   const pending = state.genAi.pendingDecisions;
-  let unread = false;
+  let headersAt: number | undefined;
   const claim = () => {
     ignored.unregister(end);
     return pending.delete(end);
   };
   const end = (shutdown = false) => {
     // Flush leaves in-flight requests alone. Shutdown retires the provider.
-    if (!shutdown && !unread) return;
+    if (!shutdown && headersAt === undefined) return;
     if (!claim()) return;
     try {
-      finish({});
+      // A flush or garbage collection can happen long after the response arrived.
+      finish({}, headersAt);
     } catch {
       // An exporter failure must not interrupt shutdown.
     }
@@ -314,11 +322,11 @@ function waitForReader(finish: (body: Item) => void) {
     claim,
     headers(promise: object) {
       if (!pending.has(end)) return;
-      unread = true;
+      headersAt = performance.timeOrigin + performance.now();
       ignored.register(promise, end, end);
     },
     parse() {
-      unread = false;
+      headersAt = undefined;
       ignored.unregister(end);
     },
   };
@@ -330,7 +338,7 @@ function waitForReader(finish: (body: Item) => void) {
  */
 export function traceDecision(
   invoke: () => any,
-  finish: (body: Item) => void,
+  finish: (body: Item, endTime?: number) => void,
   fail: (error: unknown, closed: boolean) => void
 ): any {
   let promise;
