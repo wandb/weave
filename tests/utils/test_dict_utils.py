@@ -87,3 +87,9 @@ def test_sum_dict_leaves_deep_nested():
         },
         "top": [10, "mixed", 20],
     }
+
+
+def test_sum_dict_leaves_lists_are_concatenated_not_summed():
+    """List values are concatenated, even when they only contain numbers or are empty."""
+    assert sum_dict_leaves([{"a": [1, 2]}, {"a": [3]}]) == {"a": [1, 2, 3]}
+    assert sum_dict_leaves([{"a": []}, {"a": []}]) == {"a": []}

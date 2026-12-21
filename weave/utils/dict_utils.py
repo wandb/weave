@@ -87,6 +87,7 @@ def sum_dict_leaves(dicts: list[dict]) -> dict:
     """
     nested_dicts: dict[str, list[dict]] = defaultdict(list)
     result: dict[str, Any] = defaultdict(list)
+    list_keys: set[str] = set()
 
     # First, collect all nested dictionaries by key
     for d in dicts:
@@ -95,6 +96,7 @@ def sum_dict_leaves(dicts: list[dict]) -> dict:
                 nested_dicts[k].append(v)
             elif v is not None:
                 if isinstance(v, list):
+                    list_keys.add(k)
                     result[k].extend(v)
                 else:
                     result[k].append(v)
@@ -102,7 +104,11 @@ def sum_dict_leaves(dicts: list[dict]) -> dict:
     # Sum those values that are numbers
     for k, values in result.items():
         # we only sum numbers if we are not going to combine nested dicts later
-        if k not in nested_dicts and all(isinstance(v, numbers.Number) for v in values):
+        if (
+            k not in nested_dicts
+            and k not in list_keys
+            and all(isinstance(v, numbers.Number) for v in values)
+        ):
             result[k] = sum(values)
 
     # Then recursively sum each collection of nested dictionaries
