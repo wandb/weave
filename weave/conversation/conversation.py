@@ -10,12 +10,16 @@ attributes when used as context managers.
 
 from __future__ import annotations
 
+import builtins
+import json
 import logging
+import sys
+import traceback
 import types
 import uuid
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from typing_extensions import Self, deprecated
@@ -147,12 +151,98 @@ _ADD_EVENT_DEPRECATION_MESSAGE = (
 )
 
 
+# The same exception can cross several span contexts before the caller catches it.
+_ErrorScope = list[tuple[BaseException, dict[str, int]]]
+_ERROR_SCOPES = "weave.conversation.error_scopes"
+
+
+def _error_scopes() -> tuple[_ErrorScope, ...]:
+    return cast(tuple[_ErrorScope, ...], otel_context.get_value(_ERROR_SCOPES) or ())
+
+
+def _hide_error_message(error: BaseException) -> None:
+    """Mark a provider exception for every active span that could record it on exit."""
+    status = vars(error).get("status_code")
+    attributes = {"http.response.status_code": status} if type(status) is int else {}
+    for scope in _error_scopes():
+        scope.append((error, attributes))
+
+
+def _private_causes(error: BaseException, scope: _ErrorScope) -> _ErrorScope:
+    """Find marked exceptions that Python would print in a chain or task group."""
+    if not scope:
+        return []
+    found: _ErrorScope = []
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        found.extend(entry for entry in scope if current is entry[0])
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+        if sys.version_info >= (3, 11) and isinstance(
+            current, builtins.BaseExceptionGroup
+        ):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return found
+
+
+def _repeats_private_error(error: BaseException, private: BaseException) -> bool:
+    """Distinguish wrappers that copy provider text from new application errors."""
+    body = vars(private).get("body")
+    messages = (
+        private.args[0] if private.args else None,
+        body.get("message") if type(body) is dict else None,
+    )
+    while True:
+        if error is private or any(arg is private for arg in error.args):
+            return True
+        text = str(error)
+        for msg in messages:
+            if type(msg) is not str or not msg:
+                continue
+            # "invalid age" can be part of "invalid agent configuration".
+            start = text.find(msg)
+            while start != -1:
+                end = start + len(msg)
+                joins_left = (
+                    start > 0 and msg[0].isalnum() and text[start - 1].isalnum()
+                )
+                joins_right = (
+                    end < len(text) and msg[-1].isalnum() and text[end].isalnum()
+                )
+                if not (joins_left or joins_right):
+                    return True
+                start = text.find(msg, start + 1)
+            if (
+                repr(msg) in text
+                or json.dumps(msg) in text
+                or json.dumps(msg, ensure_ascii=False) in text
+            ):
+                return True
+        # A TaskGroup can propagate a single failure inside an ExceptionGroup.
+        if not (
+            sys.version_info >= (3, 11)
+            and isinstance(error, builtins.BaseExceptionGroup)
+            and len(error.exceptions) == 1
+        ):
+            return False
+        error = error.exceptions[0]
+
+
 class _SpanBase(BaseModel):
     """Shared config for span classes that use ``model`` as a field name."""
 
     model_config = ConfigDict(protected_namespaces=())
 
     _otel_span: _OTelSpan | None = PrivateAttr(default=None)
+    _error_scope: _ErrorScope = PrivateAttr(default_factory=list)
     _otel_token: _OTelToken | None = PrivateAttr(default=None)
     # Explicit OTel parent context, set by a parent span's ``start_llm`` /
     # ``start_tool`` / ``start_subagent`` factories (see ``_thread_otel_context``)
@@ -205,8 +295,10 @@ class _SpanBase(BaseModel):
             kwargs["context"] = Context()
         self._otel_span = tracer.start_span(name, **kwargs)
         if set_current:
+            context = otel_trace.set_span_in_context(self._otel_span)
+            scopes = (*_error_scopes(), self._error_scope)
             self._otel_token = otel_context.attach(
-                otel_trace.set_span_in_context(self._otel_span)
+                otel_context.set_value(_ERROR_SCOPES, scopes, context)
             )
         # Stamp the active conversation's attributes on every span. Read from the
         # conversation contextvar (not OTel context) so they reach the root turn
@@ -224,6 +316,7 @@ class _SpanBase(BaseModel):
         SDK object recorded ``ended_at`` separately from when ``end()`` was
         called (e.g. the batch-logging path).
         """
+        self._error_scope.clear()
         if not _OTEL_AVAILABLE or self._otel_span is None:
             return
         if self._otel_span.is_recording():
@@ -278,8 +371,20 @@ class _SpanBase(BaseModel):
             if error_class.__module__ != "builtins":
                 error_type = f"{error_class.__module__}.{error_type}"
             span.set_attribute("error.type", error_type)
+            causes = _private_causes(error, self._error_scope)
+            for private, attributes in causes:
+                if _repeats_private_error(error, private):
+                    span.set_status(StatusCode.ERROR)
+                    span.set_attributes(attributes)
+                    return self
             span.set_status(StatusCode.ERROR, str(error))
-            span.record_exception(error)
+            if causes:
+                stack = traceback.format_tb(error.__traceback__)
+                span.record_exception(
+                    error, attributes={"exception.stacktrace": "".join(stack)}
+                )
+            else:
+                span.record_exception(error)
         return self
 
     def set_attributes(self, attributes: dict[str, Any]) -> Self:
@@ -1620,6 +1725,25 @@ def get_current_turn() -> Turn | None:
 def get_current_llm() -> LLM | None:
     """Return the active LLM call from contextvar, or None."""
     return _current_llm.get()
+
+
+def _started_turn() -> Turn | None:
+    turn = get_current_turn()
+    if turn is None or getattr(turn, "_ended", True):
+        return None
+    if getattr(turn, "_otel_span", None) is None:
+        return None
+    return turn
+
+
+def _ambient_parent() -> Any | None:
+    span = otel_trace.get_current_span()
+    span_context = span.get_span_context()
+    if not span_context.is_valid or not span_context.trace_flags.sampled:
+        return None
+    if span_context.is_remote or span.is_recording():
+        return otel_trace.set_span_in_context(span)
+    return None
 
 
 def _to_ns(dt: datetime | None) -> int | None:

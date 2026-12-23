@@ -16,14 +16,13 @@ import {type Attributes} from '@opentelemetry/api';
 import {
   type Conversation,
   getCurrentConversation,
-  getCurrentTurn,
   type LLM,
   type Message,
   runIsolated,
   Turn,
   type Usage,
 } from '../genai';
-import {getGenaiState} from '../genai/context';
+import {activeTurn, getGenaiState} from '../genai/context';
 import {ATTR_ERROR_TYPE, ATTR_GEN_AI_RESPONSE_ID} from '../genai/semconv';
 import {asOtelAttributes, libraryIntegration} from './integrationMetadata';
 import {
@@ -98,14 +97,6 @@ function captureFor(client: object): boolean {
     return captureSettings.get(client) === true;
   }
   return envCapture();
-}
-
-function activeTurn(): Turn | undefined {
-  const turn = getCurrentTurn();
-  if (!turn || (turn as unknown as {_ended?: boolean})._ended) {
-    return undefined;
-  }
-  return turn;
 }
 
 function modelName(client: any, request: any): string {

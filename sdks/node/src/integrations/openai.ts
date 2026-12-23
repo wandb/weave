@@ -6,7 +6,20 @@ import {
   addESMInstrumentation,
   suppressLoadOrderWarning,
 } from './instrumentations';
-import {asAttributes, libraryIntegration} from './integrationMetadata';
+import {getCurrentConversation, runIsolated, Turn} from '../genai';
+import {activeTurn, getGenaiState} from '../genai/context';
+import {SpanBase} from '../genai/spanBase';
+import {
+  DECISIONS_CREATE,
+  decisionRequest,
+  decisionOutput,
+  traceDecision,
+} from './openaiDecisions';
+import {
+  asAttributes,
+  asOtelAttributes,
+  libraryIntegration,
+} from './integrationMetadata';
 import {getGlobalClient} from '../clientApi';
 import {InternalCall} from '../call';
 import {type WeaveClient} from '../weaveClient';
@@ -733,7 +746,89 @@ function wrapStreamForTracing(args: {
   });
 }
 
+/**
+ * Trace one Decisions request as one chat span, even for multiple questions.
+ * Keep the SDK's APIPromise intact so raw response readers still own the body.
+ */
+function wrapDecisionsCreate(original: (...args: any[]) => any) {
+  return (...args: unknown[]) => {
+    if (!getGlobalClient()) return original(...args);
+    const parent = activeTurn();
+    const conversation = getCurrentConversation();
+    // Concurrent calls can share a conversation, but each needs its own active model span.
+    return runIsolated(() => {
+      Object.assign(getGenaiState(), {
+        turn: parent ?? null,
+        conversation: conversation ?? null,
+      });
+      const {capture, questions, model, inputMessages, systemInstructions} =
+        decisionRequest(args);
+      const attributes = {
+        ...asOtelAttributes(OPENAI_INTEGRATION),
+        'weave.integration.operation': DECISIONS_CREATE,
+      };
+      let turn: Turn | undefined;
+      let llm: ReturnType<Turn['startLLM']> | undefined;
+      try {
+        turn =
+          parent ??
+          Turn.create({
+            agentName: 'openai SDK',
+            conversationId: conversation?.conversationId,
+            userId: conversation?.userId,
+            userEmail: conversation?.userEmail,
+            attributes: conversation?.attributes,
+          });
+        if (!parent) turn.setAttributes(attributes);
+        llm = turn.startLLM({
+          model,
+          providerName: 'openai',
+          systemInstructions,
+        });
+        llm.record({inputMessages});
+        llm.setAttributes(attributes);
+        if (questions)
+          llm.setAttributes({'openai.decisions.questions': questions});
+      } catch {
+        // A failed model span must not expose the provider error on the turn.
+        if (!turn) return original(...args);
+      }
+      return traceDecision(
+        () => original(...args),
+        (body, endTime) => {
+          const usage = body.usage;
+          llm?.record({
+            outputType: 'json',
+            outputMessages: capture ? decisionOutput(body.answers) : [],
+            responseModel: body.model,
+            usage: usage && {
+              inputTokens: usage.input_tokens,
+              outputTokens: usage.output_tokens,
+              totalTokens: usage.total_tokens,
+              cacheReadInputTokens: usage.input_tokens_details?.cached_tokens,
+              cacheCreationInputTokens:
+                usage.input_tokens_details?.cache_write_tokens,
+              reasoningTokens: usage.output_tokens_details?.reasoning_tokens,
+            },
+          });
+          llm?.end({endTime});
+          if (!parent) turn.end({endTime});
+        },
+        (reason, closed) => {
+          const error = reason instanceof Error ? reason : new Error();
+          // Even after a flush, a caller can forward the same error to its outer turn.
+          SpanBase.hideErrorMessage(turn, error);
+          if (closed) return;
+          llm?.end({error});
+          if (!parent) turn.end({error});
+        }
+      );
+    });
+  };
+}
+
 interface OpenAIAPI {
+  decisions?: {create: any};
   baseURL?: string;
   chat: {
     completions: {
@@ -869,6 +964,17 @@ function wrapOpenAIClient<T extends OpenAIAPI>(openai: T): T {
     });
   }
 
+  const decisionsProxy = openai.decisions
+    ? new Proxy(openai.decisions, {
+        get(target, p, receiver) {
+          const value = Reflect.get(target, p, receiver);
+          return p === 'create'
+            ? wrapDecisionsCreate(value.bind(target))
+            : value;
+        },
+      })
+    : null;
+
   // Only create responses proxy if responses property exists
   const responsesProxy = openai.responses
     ? new Proxy(openai.responses, {
@@ -899,6 +1005,7 @@ function wrapOpenAIClient<T extends OpenAIAPI>(openai: T): T {
       if (hasBetaChatApis && p === 'beta') {
         return betaProxy;
       }
+      if (p === 'decisions' && decisionsProxy) return decisionsProxy;
       if (p === 'responses' && responsesProxy) {
         return responsesProxy;
       }

@@ -1,0 +1,11 @@
+{
+  "name": "openai-decisions-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node --import=weave/instrument main.mjs"
+  },
+  "dependencies": {
+    "openai": "file:../../../../../node_modules/openai7"
+  }
+}

@@ -23,7 +23,6 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any
 
-from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode
 from pydantic_core import to_jsonable_python
 
@@ -34,8 +33,8 @@ from weave.conversation import (
     Turn,
     Usage,
     get_current_conversation,
-    get_current_turn,
 )
+from weave.conversation.conversation import _ambient_parent, _started_turn
 from weave.integrations.integration_metadata import library_integration
 from weave.integrations.patcher import MultiPatcher, NoOpPatcher, SymbolPatcher
 from weave.trace.autopatch import IntegrationSettings
@@ -146,25 +145,6 @@ def _stamp_provenance(span_obj: Any) -> None:
     span_obj.set_attributes(
         {**_INTEGRATION_ATTRS, "weave.integration.operation": _OPERATION}
     )
-
-
-def _started_turn() -> Turn | None:
-    turn = get_current_turn()
-    if turn is None or getattr(turn, "_ended", True):
-        return None
-    if getattr(turn, "_otel_span", None) is None:
-        return None
-    return turn
-
-
-def _ambient_parent() -> Any | None:
-    span = otel_trace.get_current_span()
-    span_context = span.get_span_context()
-    if not span_context.is_valid or not span_context.trace_flags.sampled:
-        return None
-    if span_context.is_remote or span.is_recording():
-        return otel_trace.set_span_in_context(span)
-    return None
 
 
 def _effective_body(
