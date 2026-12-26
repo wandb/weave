@@ -42,6 +42,7 @@ from weave.conversation.types import (
     Usage,
     _parse_data_url,
 )
+from weave.trace.context.weave_client_context import get_weave_client
 from weave.trace.settings import should_disable_weave, should_redact_pii
 from weave.trace.util import Thread
 from weave.utils import pii_redaction
@@ -193,7 +194,7 @@ class _SpanBase(BaseModel):
         ``set_current=False`` starts the span without pushing it onto the
         ambient OTel context stack — see ``SubAgent.start``.
         """
-        if not _OTEL_AVAILABLE or should_disable_weave():
+        if _conversation_tracing_disabled():
             return
         tracer = otel_trace.get_tracer(_TRACER_NAME)
         kwargs: dict[str, Any] = {}
@@ -245,7 +246,7 @@ class _SpanBase(BaseModel):
         intentional configs. Returning the span (instead of a bool) lets
         mypy narrow it through the caller's ``if`` guard.
         """
-        if not _OTEL_AVAILABLE or should_disable_weave():
+        if _conversation_tracing_disabled():
             return None
         key_repr = (
             "{" + ", ".join(map(repr, key)) + "}"
@@ -1841,7 +1842,7 @@ def log_turn(
     ``messages`` records the turn input and ``output_messages`` records the
     terminal agent response on the same ``invoke_agent`` span.
     """
-    if not _OTEL_AVAILABLE or should_disable_weave():
+    if _conversation_tracing_disabled():
         return LogResult(conversation_id=conversation_id)
 
     resolved_spans = spans or []
@@ -1908,7 +1909,7 @@ def log_conversation(
     attribute is unsupported (which value wins is path-dependent).
     """
     sid = conversation_id or str(uuid.uuid4())
-    if not _OTEL_AVAILABLE or should_disable_weave():
+    if _conversation_tracing_disabled():
         return LogResult(conversation_id=sid)
 
     trace_ids: list[str] = []
@@ -1946,3 +1947,14 @@ def log_conversation(
         root_span_ids=root_span_ids,
         span_count=span_count,
     )
+
+
+def _conversation_tracing_disabled() -> bool:
+    if not _OTEL_AVAILABLE:
+        return True
+
+    if should_disable_weave():
+        return True
+
+    client = get_weave_client()
+    return client is not None and client.is_disabled
