@@ -21,6 +21,7 @@ from weave.integrations.patch import (
     unregister_import_hook,
 )
 from weave.trace import weave_init
+from weave.trace.context import weave_client_context
 from weave.wandb_interface.auth import ApiKeyCredentials
 
 
@@ -47,6 +48,7 @@ def setup_env(monkeypatch):
         _reset_import(monkeypatch, module)
 
     yield
+    weave_client_context.set_weave_client_global(None)
     reset_patched_integrations()
     unregister_import_hook()
 
