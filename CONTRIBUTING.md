@@ -33,7 +33,9 @@
 
 ## PRs
 
-1. If you are a first-time contributor, welcome! To get started, make a fork and point to the main `weave` repo:
+Only repository collaborators can open pull requests. See [Issues](#issues) for bug reports and feature requests.
+
+1. To work locally, clone your fork and configure the upstream repository.
    ```sh
    git clone https://github.com/<your-username>/weave.git
    cd weave
@@ -55,7 +57,6 @@
       git commit -m "feat(integrations): Add new integration for <your-package>"
       git push origin <your-username>/<your-branch>
       ```
-   4. Open a PR!
 
 ### Conventional Commits
 

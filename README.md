@@ -174,6 +174,8 @@ extract_fruit(
 
 Interested in pulling back the hood or contributing? Awesome, before you dive in, here's what you need to know.
 
+Only repository collaborators can open pull requests. Report bugs or suggest changes through [GitHub Issues](https://github.com/wandb/weave/issues).
+
 We're in the process of 🧹 cleaning up 🧹. This codebase contains a large amount code for the "Weave engine" and "Weave boards", which we've put on pause as we focus on Tracing and Evaluations.
 
 The Weave Tracing code is mostly in `weave/trace`. The trace server it talks to is developed in wandb/core.
