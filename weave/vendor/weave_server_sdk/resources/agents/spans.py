@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Union, Iterable, Optional
 from datetime import datetime
+from typing_extensions import Literal
 
 import httpx
 
@@ -147,6 +148,8 @@ class SpansResource(SyncAPIResource):
         group_filters: Iterable[span_query_params.GroupFilter] | Omit = omit,
         include_costs: bool | Omit = omit,
         include_details: bool | Omit = omit,
+        include_message_previews: bool | Omit = omit,
+        insight_filter_scope: Literal["any_trace_in_conversation", "trace"] | Omit = omit,
         insight_filters: Iterable[span_query_params.InsightFilter] | Omit = omit,
         limit: int | Omit = omit,
         measures: Iterable[span_query_params.Measure] | Omit = omit,
@@ -156,6 +159,7 @@ class SpansResource(SyncAPIResource):
         sort_by: Optional[Iterable[span_query_params.SortBy]] | Omit = omit,
         started_after: Union[str, datetime, None] | Omit = omit,
         started_before: Union[str, datetime, None] | Omit = omit,
+        tag_filter: Optional[span_query_params.TagFilter] | Omit = omit,
         # Use the following arguments if you need to pass additional parameters to the API that aren't available via kwargs.
         # The extra values given here take precedence over values defined on the client or passed to this method.
         extra_headers: Headers | None = None,
@@ -167,6 +171,20 @@ class SpansResource(SyncAPIResource):
         Query agent spans, either as raw rows or grouped aggregates.
 
         Args:
+          insight_filter_scope: Match each Insights filter on any trace in the conversation or all filters on
+              the queried trace. At trace scope, failures match the turns they are attributed
+              to.
+
+          sort_by: Without `group_by`, sorts span rows by a span column such as `started_at`,
+              `ended_at` or `input_tokens`; the default is `started_at` descending. With
+              `group_by`, sorts groups by a group key alias, a measure alias, or an aggregate:
+              `last_seen`, `first_seen`, `span_count`, `invocation_count`,
+              `conversation_count`, `error_count`, `total_duration_ms` or a `total_*_tokens`
+              sum; the default is the first measure, else `last_seen` descending. Span columns
+              such as `started_at` are rejected for grouped queries.
+
+          tag_filter: Filter by live tag assignments on a conversation or trace.
+
           extra_headers: Send extra headers
 
           extra_query: Add additional query parameters to the request
@@ -186,6 +204,8 @@ class SpansResource(SyncAPIResource):
                     "group_filters": group_filters,
                     "include_costs": include_costs,
                     "include_details": include_details,
+                    "include_message_previews": include_message_previews,
+                    "insight_filter_scope": insight_filter_scope,
                     "insight_filters": insight_filters,
                     "limit": limit,
                     "measures": measures,
@@ -195,6 +215,7 @@ class SpansResource(SyncAPIResource):
                     "sort_by": sort_by,
                     "started_after": started_after,
                     "started_before": started_before,
+                    "tag_filter": tag_filter,
                 },
                 span_query_params.SpanQueryParams,
             ),
@@ -388,6 +409,8 @@ class AsyncSpansResource(AsyncAPIResource):
         group_filters: Iterable[span_query_params.GroupFilter] | Omit = omit,
         include_costs: bool | Omit = omit,
         include_details: bool | Omit = omit,
+        include_message_previews: bool | Omit = omit,
+        insight_filter_scope: Literal["any_trace_in_conversation", "trace"] | Omit = omit,
         insight_filters: Iterable[span_query_params.InsightFilter] | Omit = omit,
         limit: int | Omit = omit,
         measures: Iterable[span_query_params.Measure] | Omit = omit,
@@ -397,6 +420,7 @@ class AsyncSpansResource(AsyncAPIResource):
         sort_by: Optional[Iterable[span_query_params.SortBy]] | Omit = omit,
         started_after: Union[str, datetime, None] | Omit = omit,
         started_before: Union[str, datetime, None] | Omit = omit,
+        tag_filter: Optional[span_query_params.TagFilter] | Omit = omit,
         # Use the following arguments if you need to pass additional parameters to the API that aren't available via kwargs.
         # The extra values given here take precedence over values defined on the client or passed to this method.
         extra_headers: Headers | None = None,
@@ -408,6 +432,20 @@ class AsyncSpansResource(AsyncAPIResource):
         Query agent spans, either as raw rows or grouped aggregates.
 
         Args:
+          insight_filter_scope: Match each Insights filter on any trace in the conversation or all filters on
+              the queried trace. At trace scope, failures match the turns they are attributed
+              to.
+
+          sort_by: Without `group_by`, sorts span rows by a span column such as `started_at`,
+              `ended_at` or `input_tokens`; the default is `started_at` descending. With
+              `group_by`, sorts groups by a group key alias, a measure alias, or an aggregate:
+              `last_seen`, `first_seen`, `span_count`, `invocation_count`,
+              `conversation_count`, `error_count`, `total_duration_ms` or a `total_*_tokens`
+              sum; the default is the first measure, else `last_seen` descending. Span columns
+              such as `started_at` are rejected for grouped queries.
+
+          tag_filter: Filter by live tag assignments on a conversation or trace.
+
           extra_headers: Send extra headers
 
           extra_query: Add additional query parameters to the request
@@ -427,6 +465,8 @@ class AsyncSpansResource(AsyncAPIResource):
                     "group_filters": group_filters,
                     "include_costs": include_costs,
                     "include_details": include_details,
+                    "include_message_previews": include_message_previews,
+                    "insight_filter_scope": insight_filter_scope,
                     "insight_filters": insight_filters,
                     "limit": limit,
                     "measures": measures,
@@ -436,6 +476,7 @@ class AsyncSpansResource(AsyncAPIResource):
                     "sort_by": sort_by,
                     "started_after": started_after,
                     "started_before": started_before,
+                    "tag_filter": tag_filter,
                 },
                 span_query_params.SpanQueryParams,
             ),
