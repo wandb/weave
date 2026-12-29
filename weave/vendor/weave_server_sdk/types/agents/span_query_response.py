@@ -363,6 +363,10 @@ class Span(BaseModel):
 
     trace_id: str
 
+    user_email: Optional[str] = None
+
+    user_id: Optional[str] = None
+
     wb_run_id: Optional[str] = None
 
     wb_run_step: Optional[int] = None
